@@ -228,8 +228,76 @@ class Milestone2AccumulationTests(unittest.TestCase):
 
         sealed = self.manager.get_sealed_stacks(chat_key)[0]
         self.assertEqual(sealed.status, StackStatus.CONCLUDED)
+        self.assertEqual(sealed.terms.transaction_date, "2026-11-13")
         # All required transaction fields are complete!
         self.assertEqual(len(sealed.terms.get_missing_fields()), 0)
+
+    def test_sealed_stack_does_not_silently_overwrite_confirmed_terms(self):
+        chat_key = "CHAT:m2-sealed-protect"
+        self.manager.process_message({
+            "message_id": "m1",
+            "chat_key": chat_key,
+            "sender": "Dealer A",
+            "message_text": "Selling 10Cr SDL 2028 @ 7.25",
+            "timestamp": "2026-11-13T10:00:00",
+        })
+        self.manager.process_message({
+            "message_id": "m2",
+            "chat_key": chat_key,
+            "sender": "Dealer B",
+            "message_text": "Done at 7.25",
+            "timestamp": "2026-11-13T10:02:00",
+        })
+
+        # Late/post-seal reply proposing different rate must NOT overwrite confirmed 7.25
+        self.manager.process_message({
+            "message_id": "m3",
+            "chat_key": chat_key,
+            "sender": "Dealer B",
+            "message_text": "Counter @ 7.20",
+            "reply_to_message_id": "m1",
+            "timestamp": "2026-11-13T10:01:00",
+        })
+
+        sealed = self.manager.get_sealed_stacks(chat_key)[0]
+        self.assertEqual(sealed.status, StackStatus.CONCLUDED)
+        self.assertEqual(sealed.terms.yield_value, 7.25)
+        self.assertTrue(sealed.terms.has_conflicting_terms)
+        self.assertTrue(sealed.requires_review)
+        self.assertTrue(
+            any(
+                c["field"] == "yield_value" and c["incoming_value"] == 7.20 and c["post_seal"]
+                for c in sealed.terms.conflicting_terms
+            )
+        )
+
+    def test_conflicting_quantity_recorded_without_losing_prior_evidence(self):
+        chat_key = "CHAT:m2-qty-conflict"
+        self.manager.process_message({
+            "message_id": "m1",
+            "chat_key": chat_key,
+            "sender": "Dealer A",
+            "message_text": "Selling 10Cr SDL 2028 @ 7.25",
+            "timestamp": "2026-11-13T10:00:00",
+        })
+        self.manager.process_message({
+            "message_id": "m2",
+            "chat_key": chat_key,
+            "sender": "Dealer B",
+            "message_text": "Can you do 5Cr?",
+            "reply_to_message_id": "m1",
+            "timestamp": "2026-11-13T10:01:00",
+        })
+
+        stack = self.manager.get_active_stacks(chat_key)[0]
+        self.assertTrue(stack.terms.has_conflicting_terms)
+        self.assertEqual(len(stack.terms.quantity_history), 2)
+        self.assertTrue(
+            any(
+                c["field"] == "quantity" and c["existing_value"] == 10.0 and c["incoming_value"] == 5.0
+                for c in stack.terms.conflicting_terms
+            )
+        )
 
 
 if __name__ == "__main__":

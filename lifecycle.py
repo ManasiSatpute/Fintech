@@ -43,6 +43,37 @@ class LifecycleStatus(str, Enum):
     DISCARDED = "DISCARDED"
 
 
+class BusinessStatus(str, Enum):
+    """Canonical three business statuses for extracted bond negotiations."""
+
+    PENDING = "PENDING"
+    CONCLUDED = "CONCLUDED"
+    REJECTED = "REJECTED"
+
+
+BUSINESS_STATUSES: Tuple[str, ...] = (
+    BusinessStatus.PENDING.value,
+    BusinessStatus.CONCLUDED.value,
+    BusinessStatus.REJECTED.value,
+)
+
+
+def to_business_status(status: Any) -> str:
+    """
+    Map any internal LifecycleStatus or raw status string strictly to one of the
+    three canonical business statuses: PENDING, CONCLUDED, REJECTED.
+    """
+    if status is None:
+        return BusinessStatus.PENDING.value
+    raw = status.value if isinstance(status, Enum) else str(status)
+    upper = raw.strip().upper()
+    if upper == BusinessStatus.CONCLUDED.value:
+        return BusinessStatus.CONCLUDED.value
+    if upper in {"REJECTED", "CANCELLED", "CANCELED", "DISCARDED"}:
+        return BusinessStatus.REJECTED.value
+    return BusinessStatus.PENDING.value
+
+
 class LifecycleEventType(str, Enum):
     """Types of lifecycle events extracted from messages."""
 
@@ -406,7 +437,8 @@ _EXPLICIT_CANCELLATION_PATTERNS = [
     re.compile(r"\b(?:cancel\s+kar\s*(?:do|karo|de|dena))\b", re.I),
     re.compile(r"\b(?:rehne\s+do|nahi\s+chahiye|drop\s+it|withdraw|discard)\b", re.I),
     re.compile(r"\b(?:no\s+longer\s+available|off\s+the\s+table)\b", re.I),
-    re.compile(r"^\s*cancel\s*$", re.I),
+    re.compile(r"\b(?:no\s+requirement|not\s+interested|no\s+sir)\b", re.I),
+    re.compile(r"^\s*(?:cancel|pass)\s*[!.]*\s*$", re.I),
 ]
 
 # On-hold expressions
