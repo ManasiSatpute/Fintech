@@ -114,9 +114,26 @@ class ApplicationBondIdentificationTests(unittest.IsolatedAsyncioTestCase):
                 return_value=self.reference_index,
             ),
         ):
-            report = await app.extract_trades(upload_id)
-            stored_once = await app.store_extracted_data(upload_id)
-            stored_twice = await app.store_extracted_data(upload_id)
+            await app.extract_trades(upload_id)
+            extraction_task = app.UPLOAD_SESSIONS[upload_id][
+                "_extraction_task"
+            ]
+            await extraction_task
+            report = app.UPLOAD_SESSIONS[upload_id]["extraction_job"]["result"]
+            await app.set_deal_review_state(
+                upload_id,
+                0,
+                app.ReviewStateRequest(state="reviewed"),
+            )
+            request = app.StoreRequest(verified_indices=[0])
+            stored_once = await app.store_extracted_data(
+                upload_id,
+                request=request,
+            )
+            stored_twice = await app.store_extracted_data(
+                upload_id,
+                request=request,
+            )
 
         self.assertEqual(
             report["extractions"][0]["identification"]["status"],

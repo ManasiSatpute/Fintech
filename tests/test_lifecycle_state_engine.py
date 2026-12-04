@@ -9,10 +9,30 @@ from lifecycle import (
     LifecycleEventType,
     LifecycleStatus,
     classify_message_lifecycle_event,
+    BUSINESS_STATUSES,
+    to_business_status,
 )
 
 
 class LifecycleStateEngineTests(unittest.TestCase):
+    def test_business_status_mapping_preserves_three_status_contract(self):
+        self.assertEqual(
+            BUSINESS_STATUSES,
+            {"PENDING", "CONCLUDED", "REJECTED"},
+        )
+        self.assertEqual(
+            to_business_status(LifecycleStatus.CONCLUDED),
+            "CONCLUDED",
+        )
+        self.assertEqual(
+            to_business_status("cancelled"),
+            "REJECTED",
+        )
+        self.assertEqual(
+            to_business_status(LifecycleStatus.NEGOTIATING),
+            "PENDING",
+        )
+
     def test_inquiry_followed_by_negotiation(self):
         event = LifecycleEvent(
             event_type=LifecycleEventType.NEGOTIATION,

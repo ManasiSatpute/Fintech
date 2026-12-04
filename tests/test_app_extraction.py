@@ -22,6 +22,18 @@ def context(context_id, start, snippet):
     }
 
 
+async def extract_result(upload_id):
+    start = await app.extract_trades(upload_id)
+    session = app.UPLOAD_SESSIONS[upload_id]
+    task = session["_extraction_task"]
+    await task
+    assert start == {
+        "job_id": session["extraction_job"]["job_id"],
+        "contexts_total": session["extraction_job"]["contexts_total"],
+    }
+    return session["extraction_job"]["result"]
+
+
 class AppExtractionTests(unittest.IsolatedAsyncioTestCase):
     def tearDown(self):
         app.UPLOAD_SESSIONS.clear()
@@ -34,8 +46,10 @@ class AppExtractionTests(unittest.IsolatedAsyncioTestCase):
         })
         llm_finished = threading.Event()
         loop_ran_during_llm_call = []
+        context_ids = []
 
-        def blocking_llm(_snippet):
+        def blocking_llm(_snippet, context_id=None):
+            context_ids.append(context_id)
             llm_finished.wait(timeout=1)
             llm_finished.set()
             return (
@@ -61,12 +75,13 @@ class AppExtractionTests(unittest.IsolatedAsyncioTestCase):
             ),
             patch.object(app.pipeline, "get_model_context_length", return_value=100),
         ):
-            await asyncio.gather(
-                app.extract_trades("threaded-upload"),
-                keep_event_loop_responsive(),
-            )
+            start = await app.extract_trades("threaded-upload")
+            self.assertEqual(start["contexts_total"], 1)
+            job_task = app.UPLOAD_SESSIONS["threaded-upload"]["_extraction_task"]
+            await asyncio.gather(job_task, keep_event_loop_responsive())
 
         self.assertEqual(loop_ran_during_llm_call, [True])
+        self.assertEqual(context_ids, ["slow"])
 
     async def test_context_failures_are_isolated_and_reported(self):
         upload_id = "synthetic-upload"
@@ -89,14 +104,24 @@ class AppExtractionTests(unittest.IsolatedAsyncioTestCase):
                     "correlation_id": "synthetic-correlation-id",
                     "prompt_version": "test",
                 },
-                {"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6},
+                {
+                    "prompt_tokens": 4,
+                    "completion_tokens": 2,
+                    "total_tokens": 6,
+                    "reasoning_tokens": 1,
+                },
             ),
             (
                 {
                     "deals": [{"status": "INITIATED"}],
                     "prompt_version": "test",
                 },
-                {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8},
+                {
+                    "prompt_tokens": 5,
+                    "completion_tokens": 3,
+                    "total_tokens": 8,
+                    "reasoning_tokens": 2,
+                },
             ),
         ]
         llm_mock = Mock()
@@ -107,7 +132,13 @@ class AppExtractionTests(unittest.IsolatedAsyncioTestCase):
             patch.object(
                 app.pipeline,
                 "group_into_trade_contexts",
-                return_value=(contexts, []),
+                return_value=(
+                    contexts,
+                    [{
+                        **context("no-signal", "2026-01-03", "hello there"),
+                        "skip_reason": "no_trade_signal",
+                    }],
+                ),
             ),
             patch.object(app.pipeline, "call_llm_extraction", llm_mock),
             patch.object(
@@ -117,7 +148,7 @@ class AppExtractionTests(unittest.IsolatedAsyncioTestCase):
             ),
             patch.object(app.pipeline, "get_model_context_length", return_value=100),
         ):
-            report = await app.extract_trades(upload_id)
+            report = await extract_result(upload_id)
 
         self.assertEqual(
             [call.args[0] for call in llm_mock.call_args_list],
@@ -133,6 +164,20 @@ class AppExtractionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report["deals_by_status"], {"INITIATED": 1})
         self.assertEqual(report["needs_review_count"], 1)
         self.assertEqual(
+            report["llm_usage"],
+            {
+                "calls": 2,
+                "skipped_no_signal": 1,
+                "prompt_tokens": 9,
+                "completion_tokens": 5,
+                "total_tokens": 14,
+            },
+        )
+        self.assertEqual(
+            report["token_usage"]["reasoning_tokens"],
+            3,
+        )
+        self.assertEqual(
             report["context_errors"][0]["raw_llm_output"],
             None,
         )
@@ -142,6 +187,8 @@ class AppExtractionTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(report["context_errors"][0]["correlation_id"])
         deal = report["extractions"][1]
+        self.assertEqual(report["extractions"][0]["deal_index"], 0)
+        self.assertEqual(deal["deal_index"], 1)
         self.assertEqual(deal["chat_key"], "CHAT:test")
         self.assertEqual(deal["chat_name"], "Synthetic")
         self.assertEqual(deal["chat_type"], "GROUP")
@@ -159,7 +206,15 @@ class AppExtractionTests(unittest.IsolatedAsyncioTestCase):
                 },
             ) as persist_upload,
         ):
-            await app.store_extracted_data(upload_id)
+            await app.set_deal_review_state(
+                upload_id,
+                1,
+                app.ReviewStateRequest(state="reviewed"),
+            )
+            await app.store_extracted_data(
+                upload_id,
+                request=app.StoreRequest(verified_indices=[1]),
+            )
 
         stored_deal = next(
             deal
@@ -191,7 +246,7 @@ class AppExtractionTests(unittest.IsolatedAsyncioTestCase):
             ),
             patch.object(app.pipeline, "get_model_context_length", return_value=100),
         ):
-            report = await app.extract_trades("empty-upload")
+            report = await extract_result("empty-upload")
 
         self.assertEqual(report["messages_parsed"], 0)
         self.assertEqual(report["media"], 0)
@@ -205,7 +260,12 @@ class AppExtractionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report["needs_review_count"], 0)
         self.assertEqual(
             report["token_usage"],
-            {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+            {
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
+                "reasoning_tokens": 0,
+            },
         )
 
     async def test_masked_model_values_are_restored_after_validation(self):
@@ -250,7 +310,7 @@ class AppExtractionTests(unittest.IsolatedAsyncioTestCase):
             ),
             patch.object(app.pipeline, "get_model_context_length", return_value=100),
         ):
-            report = await app.extract_trades(upload_id)
+            report = await extract_result(upload_id)
 
         self.assertEqual(validation_inputs[0][0]["buyer_text"], "[PII_001]")
         self.assertEqual(validation_inputs[0][1], "masked snippet")

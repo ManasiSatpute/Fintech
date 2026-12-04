@@ -39,8 +39,13 @@ def run_smoke(input_path: Path) -> Dict[str, Any]:
         "prompt_version": app.pipeline.PROMPT_VERSION,
         "model_name": app.pipeline.MODEL_NAME,
     })
+    async def run_extraction():
+        await app.extract_trades(upload_id)
+        await app.UPLOAD_SESSIONS[upload_id]["_extraction_task"]
+        return app.UPLOAD_SESSIONS[upload_id]["extraction_job"]["result"]
+
     try:
-        extraction_report = asyncio.run(app.extract_trades(upload_id))
+        extraction_report = asyncio.run(run_extraction())
     finally:
         app.UPLOAD_SESSIONS.pop(upload_id, None)
 

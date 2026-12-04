@@ -44,6 +44,7 @@ jsonschema==4.26.0
 jsonschema-specifications==2025.9.1
 langchain-core==1.6.2
 langchain-google-genai==4.4.0
+langchain-ollama==1.1.0
 langchain-protocol==0.0.19
 langgraph==1.2.11
 langgraph-checkpoint==4.2.0
@@ -56,6 +57,8 @@ MarkupSafe==3.0.3
 narwhals==2.26.0
 networkx==3.6.1
 numpy==2.3.5
+ollama==0.6.3
+openai==3.63.0
 orjson==3.12.0
 ormsgpack==1.12.2
 packaging==26.3

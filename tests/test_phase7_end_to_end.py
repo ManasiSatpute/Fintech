@@ -2,6 +2,7 @@ import csv
 import io
 import sqlite3
 import tempfile
+import time
 import unittest
 from datetime import datetime
 from pathlib import Path
@@ -13,6 +14,7 @@ from starlette.datastructures import UploadFile as StarletteUploadFile
 
 import app
 import db
+from bond_matching import BondMatchResult, BondMatchStatus
 from bond_reference import BondReferenceError, BondReferenceIndex
 
 
@@ -24,6 +26,24 @@ REFERENCE_COLUMNS = (
     "INTEREST_RATE",
     "CURRENCY",
 )
+
+
+def wait_for_extract_result(client, upload_id):
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        response = client.get(f"/extract/{upload_id}/progress")
+        if response.status_code != 200:
+            raise AssertionError(response.text)
+        progress = response.json()
+        if progress["state"] == "done":
+            return progress["result"]
+        if progress["state"] in {"failed", "cancelled"}:
+            raise AssertionError(
+                f"Extraction job ended in state {progress['state']}: "
+                f"{progress.get('error', '')}"
+            )
+        time.sleep(0.01)
+    raise AssertionError("Extraction job did not finish in time")
 
 
 class PhaseSevenEndToEndTests(unittest.IsolatedAsyncioTestCase):
@@ -207,7 +227,7 @@ class PhaseSevenEndToEndTests(unittest.IsolatedAsyncioTestCase):
             "parse_report": {},
         })
 
-        def extract(snippet):
+        def extract(snippet, context_id=None):
             return (
                 {
                     "deals": [deals_by_snippet[snippet]],
@@ -238,7 +258,11 @@ class PhaseSevenEndToEndTests(unittest.IsolatedAsyncioTestCase):
         ):
             response = client.post(f"/extract/{upload_id}")
             self.assertEqual(response.status_code, 200)
-            report = response.json()
+            self.assertEqual(
+                set(response.json()),
+                {"job_id", "contexts_total"},
+            )
+            report = wait_for_extract_result(client, upload_id)
         return upload_id, report, case_message_ids
 
     async def test_integrated_extraction_store_retry_and_rollback(self):
@@ -270,6 +294,18 @@ class PhaseSevenEndToEndTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(app.db, "DB_PATH", self.db_path):
             with TestClient(app.app) as client:
+                verified_indices = [
+                    deal["deal_index"]
+                    for deal in report["extractions"]
+                    if not deal.get("extraction_failed")
+                ]
+                for deal_index in verified_indices:
+                    review_response = client.post(
+                        f"/deals/{upload_id}/{deal_index}/review",
+                        json={"state": "reviewed"},
+                    )
+                    self.assertEqual(review_response.status_code, 200)
+                store_payload = {"verified_indices": verified_indices}
                 original_insert = db._insert_identification_audit
                 audit_writes = 0
 
@@ -286,7 +322,10 @@ class PhaseSevenEndToEndTests(unittest.IsolatedAsyncioTestCase):
                     "db._insert_identification_audit",
                     side_effect=fail_later_audit,
                 ):
-                    failed_response = client.post(f"/store/{upload_id}")
+                    failed_response = client.post(
+                        f"/store/{upload_id}",
+                        json=store_payload,
+                    )
                 self.assertEqual(failed_response.status_code, 500)
 
                 conn = db.get_db_connection(self.db_path)
@@ -308,7 +347,10 @@ class PhaseSevenEndToEndTests(unittest.IsolatedAsyncioTestCase):
                 finally:
                     conn.close()
 
-                stored_response = client.post(f"/store/{upload_id}")
+                stored_response = client.post(
+                    f"/store/{upload_id}",
+                    json=store_payload,
+                )
                 self.assertEqual(stored_response.status_code, 200)
                 stored = stored_response.json()
                 self.assertEqual(
@@ -381,7 +423,10 @@ class PhaseSevenEndToEndTests(unittest.IsolatedAsyncioTestCase):
                     99.5,
                 )
 
-                duplicate_response = client.post(f"/store/{upload_id}")
+                duplicate_response = client.post(
+                    f"/store/{upload_id}",
+                    json=store_payload,
+                )
                 self.assertEqual(duplicate_response.status_code, 200)
                 duplicate = duplicate_response.json()
                 self.assertTrue(duplicate["already_stored"])
@@ -419,11 +464,8 @@ class PhaseSevenEndToEndTests(unittest.IsolatedAsyncioTestCase):
 
                 index_response = client.get("/")
                 self.assertEqual(index_response.status_code, 200)
-                self.assertIn("Already stored", index_response.text)
-                self.assertIn("This extraction was not applied", index_response.text)
-                self.assertIn("Price (clean)", index_response.text)
-                self.assertIn("Failure category", index_response.text)
-                self.assertIn("Correlation ID", index_response.text)
+                self.assertIn("Accept all unflagged deals", index_response.text)
+                self.assertIn("Store 0 reviewed deals", index_response.text)
                 self.assertNotIn("Raw model output", index_response.text)
 
     async def test_api_errors_do_not_echo_sensitive_exception_details(self):
@@ -431,8 +473,25 @@ class PhaseSevenEndToEndTests(unittest.IsolatedAsyncioTestCase):
         app._store_upload_session(upload_id, {
             "upload_id": upload_id,
             "parsed_messages": [],
-            "extractions": [],
-            "identification_results": [],
+            "extractions": [{"deal_index": 0, "status": "INITIATED"}],
+            "identification_results": [
+                BondMatchResult(
+                    status=BondMatchStatus.NO_MATCH,
+                    identity_level="none",
+                    matching_method="none",
+                    attempted_methods=(),
+                    explanation="",
+                    matched_reference=None,
+                    candidate_references=(),
+                    isin_status=None,
+                    normalized_isin=None,
+                    raw_issuer_text=None,
+                    normalized_issuer_key=None,
+                    source_evidence=(),
+                    isin_source_evidence=(),
+                )
+            ],
+            "review_state": {0: "reviewed"},
         })
         sensitive_error = (
             r"C:\synthetic\private\settings.env credential=SYNTHETIC_SECRET"
@@ -444,7 +503,10 @@ class PhaseSevenEndToEndTests(unittest.IsolatedAsyncioTestCase):
                     "persist_upload",
                     side_effect=RuntimeError(sensitive_error),
                 ):
-                    store_response = client.post(f"/store/{upload_id}")
+                    store_response = client.post(
+                        f"/store/{upload_id}",
+                        json={"verified_indices": [0]},
+                    )
                 self.assertEqual(store_response.status_code, 500)
                 self.assertEqual(
                     store_response.json()["detail"],
@@ -509,8 +571,8 @@ class PhaseSevenEndToEndTests(unittest.IsolatedAsyncioTestCase):
                     self.assertLogs(app.logger, level="WARNING") as captured,
                 ):
                     extraction_response = client.post(f"/extract/{upload_id}")
+                    extraction = wait_for_extract_result(client, upload_id)
                 self.assertEqual(extraction_response.status_code, 200)
-                extraction = extraction_response.json()
                 self.assertEqual(
                     extraction["context_errors"][0]["error"],
                     "Extraction failed for this context.",
@@ -579,8 +641,11 @@ class PhaseSevenEndToEndTests(unittest.IsolatedAsyncioTestCase):
                     ),
                 ):
                     reference_response = client.post(f"/extract/{upload_id}")
+                    reference_report = wait_for_extract_result(
+                        client,
+                        upload_id,
+                    )
                 self.assertEqual(reference_response.status_code, 200)
-                reference_report = reference_response.json()
                 self.assertEqual(
                     reference_report["bond_reference_error"],
                     "Bond reference data is unavailable. Check BOND_REFERENCE_CSV.",
@@ -640,8 +705,12 @@ class PhaseSevenEndToEndTests(unittest.IsolatedAsyncioTestCase):
                     patch.object(app, "get_bond_reference_index", return_value=None),
                 ):
                     invalid_deal_response = client.post(f"/extract/{upload_id}")
+                    invalid_deal_report = wait_for_extract_result(
+                        client,
+                        upload_id,
+                    )
                 self.assertEqual(invalid_deal_response.status_code, 200)
-                invalid_deal = invalid_deal_response.json()["extractions"][0]
+                invalid_deal = invalid_deal_report["extractions"][0]
                 self.assertEqual(
                     invalid_deal["error"],
                     "A model deal could not be validated.",

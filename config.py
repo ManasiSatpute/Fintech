@@ -5,6 +5,18 @@ from datetime import date
 from pathlib import Path
 from typing import List, Optional
 
+from dotenv import load_dotenv
+
+
+def _load_dotenv(dotenv_path: Optional[Path] = None) -> None:
+    load_dotenv(
+        dotenv_path or Path(__file__).resolve().with_name(".env"),
+        override=False,
+    )
+
+
+_load_dotenv()
+
 
 def _list_setting(name: str, default: List[str]) -> List[str]:
     value = os.getenv(name)
@@ -52,6 +64,33 @@ UPLOAD_SESSION_TTL_SECONDS = _int_setting(
 
 MODEL_NAME = os.getenv("MODEL_NAME", "gemma4:31b-cloud")
 LLM_RETRIES = _int_setting("LLM_RETRIES", 1)
+OLLAMA_NUM_CTX = _int_setting("OLLAMA_NUM_CTX", 8192, minimum=1)
+LLM_PROVIDER = os.getenv("LLM_PROVIDER", "ollama").strip().lower()
+LLM_API_KEY = os.getenv("LLM_API_KEY")
+if not LLM_API_KEY and LLM_PROVIDER == "groq":
+    LLM_API_KEY = os.getenv("GROQ_API_KEY")
+elif not LLM_API_KEY and LLM_PROVIDER == "gemini":
+    LLM_API_KEY = os.getenv("GEMINI_API_KEY")
+_default_llm_base_url = {
+    "groq": "https://api.groq.com/openai/v1",
+    "gemini": "https://generativelanguage.googleapis.com/v1beta/openai/",
+}.get(LLM_PROVIDER)
+LLM_BASE_URL = os.getenv("LLM_BASE_URL") or _default_llm_base_url
+LLM_TIMEOUT_SECONDS = float(os.getenv("LLM_TIMEOUT_SECONDS", "60"))
+if LLM_TIMEOUT_SECONDS <= 0:
+    raise ValueError("LLM_TIMEOUT_SECONDS must be greater than 0")
+LLM_CONCURRENCY = _int_setting("LLM_CONCURRENCY", 1, minimum=1)
+LLM_MAX_RATE_LIMIT_RETRIES = _int_setting(
+    "LLM_MAX_RATE_LIMIT_RETRIES", 3
+)
+LLM_MAX_OUTPUT_TOKENS = _int_setting("LLM_MAX_OUTPUT_TOKENS", 4000, minimum=1)
+LLM_REASONING_EFFORT = os.getenv("LLM_REASONING_EFFORT", "low").strip().lower()
+if LLM_REASONING_EFFORT not in {"low", "medium", "high"}:
+    raise ValueError("LLM_REASONING_EFFORT must be low, medium, or high")
+LLM_MAX_TPM = _int_setting("LLM_MAX_TPM", 0)
+PROMPT_EXAMPLES_LEAN = _bool_setting("PROMPT_EXAMPLES_LEAN", True)
+HOSTED_LLM_REQUIRE_CONFIRM = _bool_setting("HOSTED_LLM_REQUIRE_CONFIRM", True)
+ALLOW_HOSTED_LLM = _bool_setting("ALLOW_HOSTED_LLM", True)
 
 MARKET_HOLIDAYS = _list_setting("MARKET_HOLIDAYS", [])
 for holiday in MARKET_HOLIDAYS:

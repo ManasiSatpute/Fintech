@@ -357,9 +357,27 @@ def test_mocked_multibond_extraction_persists_each_deal_message_link(tmp_path):
             patch.object(app.pipeline, "get_model_context_length", return_value=100),
             patch.object(app.db, "DB_PATH", str(database_path)),
         ):
-            report = asyncio.run(app.extract_trades(upload_id))
+            async def extract_result():
+                await app.extract_trades(upload_id)
+                await app.UPLOAD_SESSIONS[upload_id]["_extraction_task"]
+                return app.UPLOAD_SESSIONS[upload_id]["extraction_job"]["result"]
+
+            report = asyncio.run(extract_result())
             assert report["deals_by_status"] == {"INITIATED": 2}
-            assert asyncio.run(app.store_extracted_data(upload_id))["transactions_stored"] == 2
+            for deal in report["extractions"]:
+                asyncio.run(app.set_deal_review_state(
+                    upload_id,
+                    deal["deal_index"],
+                    app.ReviewStateRequest(state="reviewed"),
+                ))
+            assert asyncio.run(app.store_extracted_data(
+                upload_id,
+                request=app.StoreRequest(
+                    verified_indices=[
+                        deal["deal_index"] for deal in report["extractions"]
+                    ],
+                ),
+            ))["transactions_stored"] == 2
 
         stored = app.db.fetch_database_data(str(database_path))
         assert len(stored["transactions"]) == 2

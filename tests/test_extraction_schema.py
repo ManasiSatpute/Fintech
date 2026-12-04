@@ -7,14 +7,14 @@ from scripts.baseline_report import pipeline
 
 
 def response(content):
-    return SimpleNamespace(
-        content=content,
-        usage_metadata={
-            "input_tokens": 10,
-            "output_tokens": 5,
+    return (
+        content,
+        {
+            "prompt_tokens": 10,
+            "completion_tokens": 5,
             "total_tokens": 15,
+            "reasoning_tokens": 0,
         },
-        response_metadata={},
     )
 
 
@@ -42,7 +42,11 @@ class ExtractionSchemaTests(unittest.TestCase):
                 side_effect=[response('{"deals": "not a list"}'), valid_response]
             )
         )
-        with patch.object(pipeline, "ChatOllama", return_value=llm) as constructor:
+        with patch.object(
+            pipeline.llm_client,
+            "get_llm_client",
+            return_value=llm,
+        ) as constructor:
             with patch.object(pipeline.config, "LLM_RETRIES", 1):
                 result, tokens = pipeline.call_llm_extraction(
                     "Chat: Synthetic\nType: PRIVATE\n#1 [OWN] Desk: offer"
@@ -53,7 +57,11 @@ class ExtractionSchemaTests(unittest.TestCase):
         self.assertEqual(result["deals"][0]["settlement_text"], None)
         self.assertEqual(tokens["attempts"], 2)
         self.assertEqual(tokens["total_tokens"], 30)
-        constructor.assert_called_once()
+        self.assertEqual(tokens["reasoning_tokens"], 0)
+        constructor.assert_called_once_with(
+            pipeline.ExtractionResult.model_json_schema(),
+            model=pipeline.MODEL_NAME,
+        )
         llm.invoke.assert_called()
         second_prompt = llm.invoke.call_args_list[1].args[0]
         self.assertIn("failed schema/JSON validation", second_prompt)
@@ -63,7 +71,7 @@ class ExtractionSchemaTests(unittest.TestCase):
     def test_exhausted_parse_failure_does_not_expose_raw_model_text(self):
         raw_text = "not-json model response"
         llm = SimpleNamespace(invoke=Mock(return_value=response(raw_text)))
-        with patch.object(pipeline, "ChatOllama", return_value=llm):
+        with patch.object(pipeline.llm_client, "get_llm_client", return_value=llm):
             with patch.object(pipeline.config, "LLM_RETRIES", 0):
                 result, tokens = pipeline.call_llm_extraction("synthetic context")
 
@@ -84,7 +92,7 @@ class ExtractionSchemaTests(unittest.TestCase):
         llm = SimpleNamespace(
             invoke=Mock(side_effect=RuntimeError(secret_like_error))
         )
-        with patch.object(pipeline, "ChatOllama", return_value=llm):
+        with patch.object(pipeline.llm_client, "get_llm_client", return_value=llm):
             with patch.object(pipeline.config, "LLM_RETRIES", 1):
                 result, tokens = pipeline.call_llm_extraction("synthetic context")
 

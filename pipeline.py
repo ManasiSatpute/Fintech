@@ -12,6 +12,7 @@ Handles:
 import json
 import logging
 import re
+import time
 import unicodedata
 import uuid
 from collections import Counter
@@ -21,10 +22,10 @@ from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Tuple, Union
 
 import ollama
-from langchain_ollama import ChatOllama
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 import config
+import llm_client
 import privacy
 from bond_matching import BondMatchResult
 from bond_reference import BondReferenceIndex
@@ -626,6 +627,7 @@ AMOUNT_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
+PRICE_LIKE_DECIMAL_RE = re.compile(r"(?<![\d.])\d+(?:,\d{3})*\.\d+(?!\d)")
 YIELD_PATTERNS = [
     re.compile(r"@\s*\d{1,2}(?:\.\d+)?\s*%?", re.IGNORECASE),
     re.compile(r"\b\d{1,2}(?:\.\d+)?\s*%", re.IGNORECASE),
@@ -797,6 +799,35 @@ def get_window_relevance_score(window: List[Dict[str, Any]]) -> int:
         if not message.get("is_media", False)
     )
     return compute_hints(text)["relevance_score"]
+
+
+def has_trade_signal(messages: List[Dict[str, Any]]) -> bool:
+    signal_messages = [
+        message.get("message_text", "")
+        for message in messages
+        if not message.get("is_media", False)
+    ]
+    text = "\n".join(signal_messages)
+    if not text.strip():
+        return False
+
+    hints = compute_hints(text)
+    if (
+        hints["valid_isins"]
+        or hints["invalid_isin_candidates"]
+        or hints["partial_isin"]
+        or hints["yield"]
+        or PRICE_LIKE_DECIMAL_RE.search(text)
+    ):
+        return True
+
+    for message_text in signal_messages:
+        quantity = normalize_quantity(message_text)
+        if quantity and quantity.get("unit") in {"Cr", "Lakh"}:
+            return True
+
+    categories = match_lexicon(text)["matches"]
+    return bool(categories.get("agreement") or categories.get("pass_or_refusal"))
 
 
 def _normalize_reply_text(value: Any) -> str:
@@ -992,9 +1023,10 @@ def group_into_trade_contexts(
             "message_number_map": message_number_map,
             "relevance_score": relevance_score,
         }
-        if relevance_score >= config.RELEVANCE_THRESHOLD:
+        if has_trade_signal(burst_messages):
             contexts.append(context)
         else:
+            context["skip_reason"] = "no_trade_signal"
             skipped_low_relevance.append(context)
 
     if return_skipped:
@@ -1075,7 +1107,8 @@ def format_context_snippet(
 # 4. LLM EXTRACTION & TOKEN / CONTEXT METRICS
 # --------------------------------------------------------------------------
 
-PROMPT_VERSION = "bond-extraction-v2"
+PROMPT_VERSION = "bond-extraction-v3"
+HOSTED_PROMPT_VERSION = "bond-extraction-v4-hosted"
 EXTRACTION_STATUSES = {
     "INITIATED",
     "NEGOTIATING",
@@ -1183,26 +1216,104 @@ Return only the schema-conforming JSON, without prose or markdown fences.
 """
 
 
-def _extraction_prompt(context_snippet: str, previous_error: Optional[str] = None) -> str:
-    prompt = (
+def _remove_empty_expected_values(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            key: cleaned
+            for key, item in value.items()
+            if (cleaned := _remove_empty_expected_values(item))
+            not in (None, [], {}, "")
+        }
+    if isinstance(value, list):
+        return [_remove_empty_expected_values(item) for item in value]
+    return value
+
+
+def format_examples_for_prompt() -> str:
+    if not config.PROMPT_EXAMPLES_LEAN:
+        return json.dumps(EXTRACTION_EXAMPLES, ensure_ascii=False, indent=2)
+
+    examples = []
+    for example in EXTRACTION_EXAMPLES:
+        formatted = dict(example)
+        expected = example.get("expected")
+        if isinstance(expected, dict):
+            formatted["expected"] = _remove_empty_expected_values(expected)
+        examples.append(formatted)
+    return json.dumps(
+        examples,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+
+
+def get_prompt_version(provider: Optional[str] = None) -> str:
+    selected_provider = provider or config.LLM_PROVIDER
+    return (
+        HOSTED_PROMPT_VERSION
+        if selected_provider in llm_client.HOSTED_PROVIDERS
+        else PROMPT_VERSION
+    )
+
+
+def _extraction_prompt(
+    context_snippet: str,
+    previous_error: Optional[str] = None,
+    provider: Optional[str] = None,
+) -> str:
+    selected_provider = provider or config.LLM_PROVIDER
+    prefix = (
         f"{EXTRACTION_SYSTEM_PROMPT}\n\n"
         "Compact conversation glossary (intent hints only, not decisions):\n"
         f"{format_lexicon_glossary()}\n\n"
         "Synthetic examples (illustrative only):\n"
-        f"{json.dumps(EXTRACTION_EXAMPLES, ensure_ascii=False, indent=2)}\n\n"
-        f"Conversation Window:\n{context_snippet}"
+        f"{format_examples_for_prompt()}"
     )
+    if not config.PROMPT_EXAMPLES_LEAN:
+        prompt = f"{prefix}\n\nConversation Window:\n{context_snippet}"
+        if previous_error:
+            prompt += (
+                "\n\nYour previous response failed schema/JSON validation. "
+                "Correct the response using this error; do not repeat the failure:\n"
+                f"{previous_error}"
+            )
+        if selected_provider in llm_client.HOSTED_PROVIDERS:
+            schema = json.dumps(
+                ExtractionResult.model_json_schema(),
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+            prompt += (
+                "\n\nReturn exactly one JSON object and no other text. "
+                "The JSON object must match this schema:\n"
+                f"{schema}"
+            )
+        return prompt
+
+    if selected_provider in llm_client.HOSTED_PROVIDERS:
+        schema = json.dumps(
+            ExtractionResult.model_json_schema(),
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        prefix += (
+            "\n\nReturn exactly one JSON object and no other text. "
+            "The JSON object must match this schema:\n"
+            f"{schema}"
+        )
     if previous_error:
-        prompt += (
+        prefix += (
             "\n\nYour previous response failed schema/JSON validation. "
             "Correct the response using this error; do not repeat the failure:\n"
             f"{previous_error}"
         )
-    return prompt
+    return f"{prefix}\n\nConversation Window:\n{context_snippet}"
 
 
 def get_model_context_length(model: str = MODEL_NAME) -> int:
     """Query model context window length from Ollama client."""
+    if config.LLM_PROVIDER != "ollama":
+        return config.MODEL_CONTEXT_LENGTH_FALLBACK
     try:
         client = ollama.Client()
         show_res = client.show(model)
@@ -1228,77 +1339,132 @@ def get_model_context_length(model: str = MODEL_NAME) -> int:
 def call_llm_extraction(
     context_snippet: str,
     model: str = MODEL_NAME,
+    context_id: Optional[str] = None,
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """Return structured deals, or an explicit extraction_failed result."""
-    llm = ChatOllama(
-        model=model,
-        format=ExtractionResult.model_json_schema(),
-        temperature=0.0,
-    )
-    prompt = _extraction_prompt(context_snippet)
+    provider = config.LLM_PROVIDER
+    prompt_version = get_prompt_version(provider)
+    prompt = _extraction_prompt(context_snippet, provider=provider)
     token_metrics = {
         "prompt_tokens": 0,
         "completion_tokens": 0,
         "total_tokens": 0,
+        "reasoning_tokens": 0,
         "attempts": 0,
     }
     correlation_id = str(uuid.uuid4())
     error_category = "model_extraction_failed"
+    started_at = time.monotonic()
+    estimated_prompt_tokens = 0.0
+    rate_limit_retries = 0
+    provider_error_retries = 0
+    invalid_response_retries = 0
+    try:
+        llm = llm_client.get_llm_client(
+            ExtractionResult.model_json_schema(),
+            model=model,
+        )
+        while True:
+            token_metrics["attempts"] += 1
+            estimated_prompt_tokens += len(prompt) / 4
+            try:
+                text, usage = llm.invoke(prompt)
+            except Exception as error:
+                error_category = llm_client.error_category(error)
+                if (
+                    error_category == "rate_limited"
+                    and rate_limit_retries < config.LLM_MAX_RATE_LIMIT_RETRIES
+                ):
+                    delay = llm_client.retry_after_seconds(error)
+                    if delay is None:
+                        delay = llm_client.rate_limit_backoff(rate_limit_retries)
+                    rate_limit_retries += 1
+                    time.sleep(delay)
+                    continue
+                if (
+                    error_category == "provider_error"
+                    and not llm_client.is_connection_error(error)
+                    and provider_error_retries < config.LLM_RETRIES
+                ):
+                    provider_error_retries += 1
+                    prompt = _extraction_prompt(
+                        context_snippet,
+                        "The previous inference attempt failed; retry the extraction.",
+                        provider=provider,
+                    )
+                    continue
+                break
 
-    for attempt in range(config.LLM_RETRIES + 1):
-        token_metrics["attempts"] += 1
-        try:
-            response = llm.invoke(prompt)
-            usage = getattr(response, "usage_metadata", None) or {}
-            metadata = getattr(response, "response_metadata", None) or {}
-            prompt_tokens = usage.get(
-                "input_tokens",
-                metadata.get("prompt_eval_count", 0),
-            )
-            completion_tokens = usage.get(
-                "output_tokens",
-                metadata.get("eval_count", 0),
-            )
-            token_metrics["prompt_tokens"] += prompt_tokens
-            token_metrics["completion_tokens"] += completion_tokens
-            token_metrics["total_tokens"] += usage.get(
+            for name in (
+                "prompt_tokens",
+                "completion_tokens",
                 "total_tokens",
-                prompt_tokens + completion_tokens,
-            )
-            content = getattr(response, "content", response)
-            last_raw_text = (
-                content
-                if isinstance(content, str)
-                else json.dumps(content, ensure_ascii=False, default=str)
-            )
-            parsed = json.loads(last_raw_text)
-            validated = ExtractionResult.model_validate(parsed)
+                "reasoning_tokens",
+            ):
+                token_metrics[name] += usage.get(name, 0)
+            cleaned_text = re.sub(
+                r"<think>.*?</think>",
+                "",
+                text,
+                flags=re.IGNORECASE | re.DOTALL,
+            ).strip()
+            cleaned_text = re.sub(
+                r"^\s*```(?:json)?\s*|\s*```\s*$",
+                "",
+                cleaned_text,
+                flags=re.IGNORECASE,
+            ).strip()
+            try:
+                if not cleaned_text:
+                    raise ValueError("The model returned empty content.")
+                parsed = json.loads(cleaned_text)
+                validated = ExtractionResult.model_validate(parsed)
+            except (json.JSONDecodeError, ValidationError, TypeError, ValueError):
+                error_category = "invalid_model_response"
+                if invalid_response_retries >= config.LLM_RETRIES:
+                    break
+                invalid_response_retries += 1
+                prompt = _extraction_prompt(
+                    context_snippet,
+                    "The previous response failed schema/JSON validation.",
+                    provider=provider,
+                )
+                continue
+
             result = validated.model_dump(mode="json")
-            result["prompt_version"] = PROMPT_VERSION
+            result["prompt_version"] = prompt_version
+            result["prompt_examples_lean"] = config.PROMPT_EXAMPLES_LEAN
             return result, token_metrics
-        except (json.JSONDecodeError, ValidationError, TypeError, ValueError):
-            error_category = "invalid_model_response"
-        except Exception:
-            error_category = "provider_error"
+    except Exception as error:
+        error_category = llm_client.error_category(error)
+    finally:
+        logger.info(
+            "LLM call complete context_id=%s estimated_prompt_tokens=%.1f "
+            "actual_prompt_tokens=%d actual_completion_tokens=%d "
+            "reasoning_tokens=%d "
+            "latency_seconds=%.3f",
+            context_id or correlation_id,
+            estimated_prompt_tokens,
+            token_metrics["prompt_tokens"],
+            token_metrics["completion_tokens"],
+            token_metrics["reasoning_tokens"],
+            time.monotonic() - started_at,
+        )
 
-        if attempt < config.LLM_RETRIES:
-            retry_guidance = (
-                "The previous response failed schema/JSON validation."
-                if error_category == "invalid_model_response"
-                else "The previous inference attempt failed; retry the extraction."
-            )
-            prompt = _extraction_prompt(
-                context_snippet,
-                retry_guidance,
-            )
-
+    error_message = (
+        "The conversation exceeds the provider's per-request or per-minute "
+        "token limit."
+        if error_category == "request_too_large"
+        else "Model extraction failed. Retry or check the model service."
+    )
     return {
         "extraction_failed": True,
         "raw_text": None,
-        "error": "Model extraction failed. Retry or check the model service.",
+        "error": error_message,
         "error_category": error_category,
         "correlation_id": correlation_id,
-        "prompt_version": PROMPT_VERSION,
+        "prompt_version": prompt_version,
+        "prompt_examples_lean": config.PROMPT_EXAMPLES_LEAN,
     }, token_metrics
 
 
@@ -1949,7 +2115,7 @@ def validate_extraction(
             "extraction_failed": True,
             "raw_text": json.dumps(deal, ensure_ascii=False, default=str),
             "error": "Extraction output must be a deal object",
-            "prompt_version": PROMPT_VERSION,
+            "prompt_version": get_prompt_version(),
         }
     status_missing_defaulted = deal.get("status") not in EXTRACTION_STATUSES
     deal_to_validate = dict(deal)
@@ -1964,7 +2130,7 @@ def validate_extraction(
             "extraction_failed": True,
             "raw_text": json.dumps(deal, ensure_ascii=False, default=str),
             "error": str(error),
-            "prompt_version": PROMPT_VERSION,
+            "prompt_version": get_prompt_version(),
         }
 
     errors: List[str] = []

@@ -61,6 +61,7 @@ class BaselineReportTests(unittest.TestCase):
             "GAP_MINUTES": "20",
             "MAX_CONTEXTS": "none",
             "MODEL_NAME": "test-model",
+            "OLLAMA_NUM_CTX": "16384",
             "LLM_RETRIES": "2",
             "UPLOAD_SESSION_TTL_SECONDS": "120",
             "MARKET_HOLIDAYS": "2026-01-01, 2026-12-25",
@@ -78,6 +79,7 @@ class BaselineReportTests(unittest.TestCase):
         self.assertEqual(settings["GAP_MINUTES"], 20)
         self.assertIsNone(settings["MAX_CONTEXTS"])
         self.assertEqual(settings["MODEL_NAME"], "test-model")
+        self.assertEqual(settings["OLLAMA_NUM_CTX"], 16384)
         self.assertEqual(settings["LLM_RETRIES"], 2)
         self.assertEqual(settings["UPLOAD_SESSION_TTL_SECONDS"], 120)
         self.assertEqual(settings["MARKET_HOLIDAYS"], ["2026-01-01", "2026-12-25"])

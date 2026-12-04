@@ -38,7 +38,7 @@ class JsonlParserTests(unittest.TestCase):
         self.assertFalse(invalid["valid_isin"])
         self.assertEqual(invalid["invalid_isin_candidates"], ["US0378331006"])
 
-    def test_isin_alone_does_not_pass_and_low_relevance_is_reported(self):
+    def test_isin_alone_is_never_skipped_by_relevance_threshold(self):
         message = {
             "sender": "Sender",
             "message_text": "US0378331005",
@@ -56,9 +56,12 @@ class JsonlParserTests(unittest.TestCase):
             return_skipped=True,
         )
 
-        self.assertEqual(contexts, [])
-        self.assertEqual(len(skipped), 1)
-        self.assertLess(skipped[0]["relevance_score"], pipeline.config.RELEVANCE_THRESHOLD)
+        self.assertEqual(len(contexts), 1)
+        self.assertEqual(skipped, [])
+        self.assertLess(
+            contexts[0]["relevance_score"],
+            pipeline.config.RELEVANCE_THRESHOLD,
+        )
 
     def test_assign_contexts_groups_by_chat_key_and_follows_reply_across_gap(self):
         rows = [

@@ -73,6 +73,22 @@ ACTIVE_STATUSES: Set[LifecycleStatus] = {
     LifecycleStatus.ON_HOLD,
 }
 
+BUSINESS_STATUSES: Set[str] = {"PENDING", "CONCLUDED", "REJECTED"}
+
+
+def to_business_status(status: LifecycleStatus | str) -> str:
+    """Map detailed lifecycle states to the deal-stack business statuses."""
+    lifecycle_status = (
+        status
+        if isinstance(status, LifecycleStatus)
+        else LifecycleStatus(str(status).upper())
+    )
+    if lifecycle_status == LifecycleStatus.CONCLUDED:
+        return "CONCLUDED"
+    if lifecycle_status == LifecycleStatus.CANCELLED:
+        return "REJECTED"
+    return "PENDING"
+
 
 # --------------------------------------------------------------------------
 # 2. PYDANTIC MODELS
