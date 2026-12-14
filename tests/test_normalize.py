@@ -1,7 +1,7 @@
 import unittest
 from datetime import datetime
 
-from normalize import (
+from bond_trade_extractor.normalize import (
     detect_partial_isins,
     extract_isins,
     is_valid_isin,

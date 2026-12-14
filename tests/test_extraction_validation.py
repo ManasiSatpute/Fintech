@@ -63,7 +63,7 @@ class EvidenceValidationTests(unittest.TestCase):
         return pipeline.validate_extraction(
             {
                 "price": price,
-                "status": "INITIATED",
+                "status": "PENDING",
                 "evidence": {"price": ["#1"]},
             },
             snippet,
@@ -237,6 +237,55 @@ class EvidenceValidationTests(unittest.TestCase):
         self.assertIsNone(result["seller_text"])
         self.assertIn("side_corrected", result["warnings"])
 
+    def test_stack_confirmation_keeps_concluded_status_with_citation(self):
+        deal = concluded_deal()
+        deal["status"] = "PENDING"
+        deal["evidence"]["status"] = []
+        snippet = (
+            "Chat: Synthetic Desk\n"
+            "Type: PRIVATE\n"
+            "Date: 2026-10-20\n"
+            "#1 [10:00:00] [OWN] Desk: Offering 5 cr at 10.08\n"
+            "#2 [10:01:00] Trader B: closed at 10.08\n"
+        )
+        result = pipeline.validate_extraction(
+            deal,
+            snippet,
+            stack_status_hint="CONCLUDED",
+            stack_events=[{
+                "event_type": "DEAL_CONFIRMED",
+                "message_id": "message-2",
+                "evidence": "closed at 10.08",
+            }],
+            message_number_map={"#1": "message-1", "#2": "message-2"},
+        )
+        self.assertEqual(result["status"], "CONCLUDED")
+        self.assertIn("#2", result["evidence"]["status"])
+        self.assertIn("status_set_by_stack_evidence", result["warnings"])
+
+    def test_question_is_not_confirmation_and_model_cannot_invent_conclusion(self):
+        deal = concluded_deal()
+        deal["status"] = "CONCLUDED"
+        snippet = (
+            "Chat: Synthetic Desk\n"
+            "Type: PRIVATE\n"
+            "Date: 2026-10-20\n"
+            "#1 [10:00:00] [OWN] Desk: Offer 5 cr at 10.08\n"
+            "#2 [10:01:00] Trader B: confirmed?\n"
+        )
+        result = pipeline.validate_extraction(
+            deal,
+            snippet,
+            stack_status_hint="PENDING",
+            stack_events=[{
+                "event_type": "DEAL_CONFIRMED",
+                "message_id": "message-2",
+                "evidence": "confirmed?",
+            }],
+            message_number_map={"#1": "message-1", "#2": "message-2"},
+        )
+        self.assertEqual(result["status"], "PENDING")
+
     def test_missing_status_defaults_to_uncertain_with_warning(self):
         deal = concluded_deal()
         deal.pop("status")
@@ -244,7 +293,7 @@ class EvidenceValidationTests(unittest.TestCase):
 
         result = pipeline.validate_extraction(deal, SNIPPET)
 
-        self.assertEqual(result["status"], "UNCERTAIN")
+        self.assertEqual(result["status"], "PENDING")
         self.assertIn("status_missing_defaulted", result["warnings"])
 
     def test_unrecognized_status_defaults_to_uncertain_with_warning(self):
@@ -253,7 +302,7 @@ class EvidenceValidationTests(unittest.TestCase):
 
         result = pipeline.validate_extraction(deal, SNIPPET)
 
-        self.assertEqual(result["status"], "UNCERTAIN")
+        self.assertEqual(result["status"], "PENDING")
         self.assertIn("status_missing_defaulted", result["warnings"])
 
     def test_valid_status_is_preserved_without_default_warning(self):
@@ -270,7 +319,7 @@ class EvidenceValidationTests(unittest.TestCase):
 
         result = pipeline.validate_extraction(deal, SNIPPET)
 
-        self.assertEqual(result["status"], "UNCERTAIN")
+        self.assertEqual(result["status"], "PENDING")
         self.assertIn("status_missing_defaulted", result["warnings"])
 
     def test_valid_conclusion_has_normalized_fields_and_verified_confidence(self):
@@ -299,7 +348,7 @@ class EvidenceValidationTests(unittest.TestCase):
         self.assertIsNone(result["ytm"])
         self.assertIn("unsupported_ytm", result["warnings"])
         self.assertIn("ytm", result["missing_fields"])
-        self.assertEqual(result["status"], "NEGOTIATING")
+        self.assertEqual(result["status"], "PENDING")
         self.assertTrue(result["needs_review"])
 
     def test_isin_must_match_verbatim_in_its_evidence_lines(self):
@@ -347,7 +396,7 @@ class EvidenceValidationTests(unittest.TestCase):
         deal = concluded_deal()
         deal["evidence"]["status_evidence"] = ["#1"]
         result = pipeline.validate_extraction(deal, SNIPPET)
-        self.assertEqual(result["status"], "NEGOTIATING")
+        self.assertEqual(result["status"], "PENDING")
         self.assertIn("later_acceptance_evidence", result["missing_fields"])
 
         unrelated_ack = concluded_deal()
@@ -360,7 +409,7 @@ class EvidenceValidationTests(unittest.TestCase):
         missing_terms = concluded_deal()
         missing_terms["quantity_text"] = None
         result = pipeline.validate_extraction(missing_terms, SNIPPET)
-        self.assertEqual(result["status"], "NEGOTIATING")
+        self.assertEqual(result["status"], "PENDING")
         self.assertIn("quantity_text", result["missing_fields"])
 
     def test_cancellation_requires_refusal_as_next_message_after_offer(self):
@@ -372,14 +421,14 @@ class EvidenceValidationTests(unittest.TestCase):
             "#2 [10:01:00] Trader B: no requirement\n"
         )
         deal = concluded_deal()
-        deal["status"] = "CANCELLED"
+        deal["status"] = "REJECTED"
         deal["status_evidence"] = "no requirement"
         deal["evidence"]["status"] = ["#2"]
         deal["evidence"]["status_evidence"] = ["#2"]
 
         result = pipeline.validate_extraction(deal, snippet)
 
-        self.assertEqual(result["status"], "CANCELLED")
+        self.assertEqual(result["status"], "REJECTED")
         self.assertEqual(result["status_evidence"], "no requirement")
         self.assertNotIn("linked_offer_or_inquiry", result["missing_fields"])
         self.assertNotIn("unlinked_cancellation_refusal", result["warnings"])
@@ -395,14 +444,14 @@ class EvidenceValidationTests(unittest.TestCase):
             "    replying to: Offer Synthetic GS Aug 2030 at 10.08 for 5 cr\n"
         )
         deal = concluded_deal()
-        deal["status"] = "CANCELLED"
+        deal["status"] = "REJECTED"
         deal["status_evidence"] = "nahi"
         deal["evidence"]["status"] = ["#3"]
         deal["evidence"]["status_evidence"] = ["#3"]
 
         result = pipeline.validate_extraction(deal, snippet)
 
-        self.assertEqual(result["status"], "CANCELLED")
+        self.assertEqual(result["status"], "REJECTED")
         self.assertEqual(result["status_evidence"], "nahi")
         self.assertNotIn("linked_offer_or_inquiry", result["missing_fields"])
 
@@ -416,20 +465,20 @@ class EvidenceValidationTests(unittest.TestCase):
             "#3 [10:02:00] [OWN] Desk: Offering Synthetic GS Aug 2030 at 10.08 for 5 cr\n"
         )
         deal = concluded_deal()
-        deal["status"] = "CANCELLED"
+        deal["status"] = "REJECTED"
         deal["status_evidence"] = "rehne do"
         deal["evidence"]["status"] = ["#2"]
         deal["evidence"]["status_evidence"] = ["#2"]
 
         result = pipeline.validate_extraction(deal, snippet)
-        self.assertEqual(result["status"], "UNCERTAIN")
+        self.assertEqual(result["status"], "PENDING")
         self.assertIn("linked_offer_or_inquiry", result["missing_fields"])
         self.assertIn("unlinked_cancellation_refusal", result["warnings"])
 
         silent_deal = concluded_deal()
-        silent_deal["status"] = "INITIATED"
+        silent_deal["status"] = "PENDING"
         silent_result = pipeline.validate_extraction(silent_deal, snippet)
-        self.assertEqual(silent_result["status"], "INITIATED")
+        self.assertEqual(silent_result["status"], "PENDING")
 
     def test_buyer_seller_equality_only_errors_when_both_are_known(self):
         deal = concluded_deal()

@@ -3,16 +3,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import db
+from bond_trade_extractor import db
 
 
 STATUSES = (
-    "INITIATED",
-    "NEGOTIATING",
+    "PENDING",
     "CONCLUDED",
-    "CANCELLED",
-    "UNCERTAIN",
-    "DISCARDED",
+    "REJECTED",
 )
 
 
@@ -182,8 +179,7 @@ class DatabaseStoreTests(unittest.TestCase):
         self.assertEqual(transaction["ytm"], 10.08)
         self.assertEqual(transaction["ytm_display"], "10.08%")
         self.assertEqual(transaction["settlement_text"], "T+1")
-        self.assertEqual(transaction["settlement_date"], "2026-10-27")
-        self.assertEqual(transaction["status"], "INITIATED")
+        self.assertEqual(transaction["status"], "PENDING")
         self.assertEqual(transaction["needs_review"], 1)
         self.assertEqual(transaction["confidence"], 0.85)
 
@@ -203,8 +199,7 @@ class DatabaseStoreTests(unittest.TestCase):
 
         stored = db.fetch_database_data(self.db_path)["transactions"][0]
 
-        self.assertIsNone(stored["settlement_reference"])
-        self.assertIsNone(stored["settlement_date"])
+        self.assertIsNone(stored["settlement_text"])
         self.assertEqual(stored["settlement_display"], "—")
 
     def test_isin_without_bond_identity_does_not_create_invalid_bond_row(self):
@@ -266,8 +261,7 @@ class DatabaseStoreTests(unittest.TestCase):
 
         stored = db.fetch_database_data(self.db_path)["transactions"][0]
 
-        self.assertEqual(stored["settlement_reference"], "OTHER")
-        self.assertEqual(stored["settlement_date"], "2026-10-26")
+        self.assertEqual(stored["settlement_text"], "Mon VD")
         self.assertEqual(stored["settlement_text"], "Mon VD")
         self.assertEqual(stored["settlement_display"], "Mon VD")
 
@@ -280,8 +274,7 @@ class DatabaseStoreTests(unittest.TestCase):
 
         stored = db.fetch_database_data(self.db_path)["transactions"][0]
 
-        self.assertEqual(stored["settlement_reference"], "T1")
-        self.assertEqual(stored["settlement_date"], "2026-10-27")
+        self.assertEqual(stored["settlement_text"], "T+1")
         self.assertEqual(stored["settlement_display"], "T+1")
 
     def test_re_storing_upload_does_not_duplicate_messages(self):
@@ -304,7 +297,7 @@ class DatabaseStoreTests(unittest.TestCase):
             for row in db.fetch_database_data(self.db_path)["transactions"]
         }
 
-        self.assertEqual(stored_statuses, {"UNCERTAIN"})
+        self.assertEqual(stored_statuses, {"PENDING"})
 
     def test_deal_without_citations_links_all_messages_in_context(self):
         deal = self.deals()[0]

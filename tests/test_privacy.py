@@ -1,9 +1,9 @@
 import unittest
 from unittest.mock import patch
 
-import config
-import pipeline
-import privacy
+from bond_trade_extractor import config
+from bond_trade_extractor import pipeline
+from bond_trade_extractor import privacy
 
 
 class PrivacyMaskingTests(unittest.TestCase):

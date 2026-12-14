@@ -21,9 +21,11 @@ Verifies all 15 required scenarios:
 
 import unittest
 from datetime import datetime
+from pathlib import Path
 
-from deal_stack_manager import DealStackManager
-from deal_stack_models import (
+from bond_trade_extractor.deal_stack_manager import DealStackManager
+from bond_trade_extractor import pipeline
+from bond_trade_extractor.deal_stack_models import (
     AssignmentDecision,
     DealStack,
     SealReason,
@@ -152,7 +154,7 @@ class DealStackManagerTests(unittest.TestCase):
     # 4. Maintaining separate negotiations for the same ISIN
     # ----------------------------------------------------------------------
     def test_maintaining_separate_negotiations_for_same_isin(self):
-        isin = "IN0020200001"
+        isin = "US0378331005"
         # Deal 1: Dealer A and Dealer B negotiating ISIN IN0020200001 for 5Cr
         self.manager.process_message({
             "message_id": "d1-m1",
@@ -165,16 +167,16 @@ class DealStackManagerTests(unittest.TestCase):
             "message_id": "d1-m2",
             "chat_key": "CHAT:bond-room",
             "sender": "Dealer B",
-            "message_text": "Can you do 7.14?",
+            "message_text": "Okay",
             "timestamp": "2026-11-03T10:01:00",
         })
 
-        # Deal 2: Dealer C independently offers 10Cr of the same ISIN at 7.18
+        # Deal 2: Dealer C independently offers 5Cr of the same ISIN at 7.15
         res_d2 = self.manager.process_message({
             "message_id": "d2-m1",
             "chat_key": "CHAT:bond-room",
             "sender": "Dealer C",
-            "message_text": f"I have 10Cr {isin} to sell at 7.18",
+            "message_text": f"I have 5Cr {isin} to sell at 7.15",
             "timestamp": "2026-11-03T10:05:00",
         })
 
@@ -546,6 +548,35 @@ class DealStackManagerTests(unittest.TestCase):
         self.assertEqual(len(chat1_stacks), 1)
         self.assertEqual(len(chat2_stacks), 0)
         self.assertEqual(len(chat1_stacks[0].messages), 1)
+    
+    def test_interleaved_chat_produces_two_participant_routed_stacks(self):
+        raw = Path("testFiles/chat_interleaved.txt").read_text(encoding="utf-8-sig")
+        messages, _ = pipeline.parse_raw_chat_content(
+            raw,
+            chat_id="interleaved",
+            return_report=True,
+        )
+        manager = DealStackManager()
+        for index, message in enumerate(messages):
+            manager.process_message(
+                message,
+                chat_key="interleaved",
+            )
+
+        stacks = manager.get_all_stacks("interleaved")
+        self.assertEqual(len(stacks), 2)
+        sdls = [
+            stack for stack in stacks
+            if any("Maharashtra" in message.message_text for message in stack.messages)
+        ]
+        gs_stacks = [
+            stack for stack in stacks
+            if any("GS" in message.message_text for message in stack.messages)
+        ]
+        self.assertEqual(len(sdls), 1)
+        self.assertEqual(len(gs_stacks), 1)
+        for stack in stacks:
+            self.assertEqual(stack.status.value, "CONCLUDED")
 
 
 if __name__ == "__main__":

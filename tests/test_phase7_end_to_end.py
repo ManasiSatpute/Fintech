@@ -12,10 +12,10 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from starlette.datastructures import UploadFile as StarletteUploadFile
 
-import app
-import db
-from bond_matching import BondMatchResult, BondMatchStatus
-from bond_reference import BondReferenceError, BondReferenceIndex
+from bond_trade_extractor import app
+from bond_trade_extractor import db
+from bond_trade_extractor.bond_matching import BondMatchResult, BondMatchStatus
+from bond_trade_extractor.bond_reference import BondReferenceError, BondReferenceIndex
 
 
 REFERENCE_COLUMNS = (
@@ -95,7 +95,7 @@ class PhaseSevenEndToEndTests(unittest.IsolatedAsyncioTestCase):
     @staticmethod
     def _deal(**fields):
         return {
-            "status": "INITIATED",
+            "status": "PENDING",
             "evidence": {"status": ["#1"]},
             **fields,
         }
@@ -242,6 +242,7 @@ class PhaseSevenEndToEndTests(unittest.IsolatedAsyncioTestCase):
 
         with (
             patch.object(app.config, "MAX_CONTEXTS", None),
+            patch.object(app.config, "USE_DEAL_STACKS", False),
             patch.object(
                 app.pipeline,
                 "group_into_trade_contexts",
@@ -292,7 +293,11 @@ class PhaseSevenEndToEndTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("unsupported_price", deals_by_context[name]["warnings"])
         self.assertEqual(deals_by_context["explicit-price"]["price"], 99.5)
 
-        with patch.object(app.db, "DB_PATH", self.db_path):
+        with patch.object(
+            app.config,
+            "DATABASE_URL",
+            "sqlite:///" + Path(self.db_path).as_posix(),
+        ):
             with TestClient(app.app) as client:
                 verified_indices = [
                     deal["deal_index"]
@@ -319,7 +324,7 @@ class PhaseSevenEndToEndTests(unittest.IsolatedAsyncioTestCase):
                     return original_insert(conn, values)
 
                 with patch(
-                    "db._insert_identification_audit",
+                    "bond_trade_extractor.db._insert_identification_audit",
                     side_effect=fail_later_audit,
                 ):
                     failed_response = client.post(
@@ -368,7 +373,7 @@ class PhaseSevenEndToEndTests(unittest.IsolatedAsyncioTestCase):
                 try:
                     rows = conn.execute(
                         """
-                        SELECT t.identification_status, t.bond_id, t.final_price,
+                        SELECT t.identification_status, t.bond_id, t.price,
                                b.isin, m.message_id
                         FROM transactions t
                         JOIN transaction_messages tm
@@ -414,12 +419,12 @@ class PhaseSevenEndToEndTests(unittest.IsolatedAsyncioTestCase):
                     )
                 for name in ("yield-price", "coupon-price", "amount-price"):
                     self.assertIsNone(
-                        rows_by_message[case_message_ids[name]]["final_price"]
+                        rows_by_message[case_message_ids[name]]["price"]
                     )
                 self.assertEqual(
                     rows_by_message[
                         case_message_ids["explicit-price"]
-                    ]["final_price"],
+                    ]["price"],
                     99.5,
                 )
 
@@ -473,7 +478,7 @@ class PhaseSevenEndToEndTests(unittest.IsolatedAsyncioTestCase):
         app._store_upload_session(upload_id, {
             "upload_id": upload_id,
             "parsed_messages": [],
-            "extractions": [{"deal_index": 0, "status": "INITIATED"}],
+            "extractions": [{"deal_index": 0, "status": "PENDING"}],
             "identification_results": [
                 BondMatchResult(
                     status=BondMatchStatus.NO_MATCH,
@@ -496,10 +501,14 @@ class PhaseSevenEndToEndTests(unittest.IsolatedAsyncioTestCase):
         sensitive_error = (
             r"C:\synthetic\private\settings.env credential=SYNTHETIC_SECRET"
         )
-        with patch.object(app.db, "DB_PATH", self.db_path):
+        with patch.object(
+            app.config,
+            "DATABASE_URL",
+            "sqlite:///" + Path(self.db_path).as_posix(),
+        ):
             with TestClient(app.app) as client:
                 with patch.object(
-                    app.db,
+                    app.storage,
                     "persist_upload",
                     side_effect=RuntimeError(sensitive_error),
                 ):
@@ -521,7 +530,7 @@ class PhaseSevenEndToEndTests(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn(secret.casefold(), store_response.text.casefold())
 
                 with patch.object(
-                    app.db,
+                    app.storage,
                     "fetch_database_data",
                     side_effect=RuntimeError(sensitive_error),
                 ):

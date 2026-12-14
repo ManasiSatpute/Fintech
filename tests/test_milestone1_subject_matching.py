@@ -15,15 +15,15 @@ Verifies:
 
 import unittest
 
-from deal_stack_manager import DealStackManager
-from deal_stack_matcher import (
+from bond_trade_extractor.deal_stack_manager import DealStackManager
+from bond_trade_extractor.deal_stack_matcher import (
     _check_hard_conflicts,
     compute_subject_fingerprint,
     extract_bond_features,
     match_message_to_stacks,
     score_stack_candidate,
 )
-from deal_stack_models import (
+from bond_trade_extractor.deal_stack_models import (
     AssignmentDecision,
     DealStack,
     DealTerms,
@@ -108,6 +108,28 @@ class Milestone1SubjectMatchingTests(unittest.TestCase):
         score = score_stack_candidate(feat, stack)
         self.assertTrue(score.is_conflicting_bond)
         self.assertEqual(score.total_score, 0.0)
+
+    def test_missing_subject_dimensions_remain_compatible_with_partial_score(self):
+        features = extract_bond_features({
+            "message_text": "Can you do 8.50?",
+            "message_id": "m-partial-subject",
+            "sender": "Dealer B",
+        })
+        stack = DealStack(
+            chat_key="CHAT:partial-score",
+            issuer="PFC",
+            industry="PSU",
+            maturity="2028",
+            opened_at="2026-11-13T10:00:00",
+            last_activity_at="2026-11-13T10:00:00",
+        )
+
+        score = score_stack_candidate(features, stack)
+
+        self.assertFalse(score.is_conflicting_bond)
+        self.assertGreater(score.breakdown[EvidenceTier.INSTRUMENT_ISSUER.value], 0)
+        self.assertTrue(any("Partial issuer identity evidence" in reason for reason in score.reasons))
+        self.assertTrue(any("Partial maturity identity evidence" in reason for reason in score.reasons))
 
     # ----------------------------------------------------------------------
     # 2. Industry / Sector Identification & Matching
@@ -208,11 +230,22 @@ class Milestone1SubjectMatchingTests(unittest.TestCase):
             coupon_rate=7.25,
         )
         fp = compute_subject_fingerprint(terms)
-        self.assertEqual(fp, "BOND:PFC:NCD:PSU:2028:5Y:AAA:7.25%")
+        self.assertEqual(
+            fp,
+            "BOND:INSTRUMENT=NCD:ISSUER=PFC:INDUSTRY=PSU:"
+            "CREDIT_RATING=AAA:MATURITY=2028:TENOR=5Y",
+        )
 
         # Same ISIN always takes precedence
         terms_with_isin = DealTerms(isin="INE134E08KO9", issuer="PFC")
         self.assertEqual(compute_subject_fingerprint(terms_with_isin), "ISIN:INE134E08KO9")
+
+    def test_maturity_date_is_normalized_using_reference_date_formats(self):
+        features = extract_bond_features({
+            "message_text": "Maturity 15-Feb-2028",
+            "message_id": "maturity-date",
+        })
+        self.assertEqual(features.maturity, "2028-02-15")
 
     # ----------------------------------------------------------------------
     # 6. Simultaneous Negotiations Separated by Rating / Tenor / Industry
@@ -267,6 +300,99 @@ class Milestone1SubjectMatchingTests(unittest.TestCase):
 
         active = self.manager.get_active_stacks("CHAT:tenors")
         self.assertEqual(len(active), 2)
+
+    def test_subject_dimensions_accumulate_across_messages(self):
+        chat_key = "CHAT:partial-subject"
+        messages = (
+            ("m1", "Sammaan 2028"),
+            ("m2", "AA+ 3y"),
+            ("m3", "10cr 9.5"),
+        )
+        results = [
+            self.manager.process_message({
+                "message_id": message_id,
+                "chat_key": chat_key,
+                "sender": "Dealer A",
+                "message_text": text,
+                "timestamp": f"2026-11-13T10:0{index}:00",
+            })
+            for index, (message_id, text) in enumerate(messages)
+        ]
+
+        self.assertEqual(
+            [result.decision for result in results],
+            [
+                AssignmentDecision.NEW_STACK,
+                AssignmentDecision.ASSIGN_EXISTING,
+                AssignmentDecision.ASSIGN_EXISTING,
+            ],
+        )
+        stacks = self.manager.get_active_stacks(chat_key)
+        self.assertEqual(len(stacks), 1)
+        terms = stacks[0].terms
+        self.assertEqual(terms.issuer, "Sammaan")
+        self.assertEqual(terms.industry, "NBFC")
+        self.assertEqual(terms.maturity, "2028")
+        self.assertEqual(terms.credit_rating, "AA+")
+        self.assertEqual(terms.tenor, "3Y")
+        self.assertEqual(terms.quantity, 10.0)
+        self.assertEqual(terms.yield_value, 9.5)
+
+    def test_different_issuers_with_same_maturity_open_separate_stacks(self):
+        chat_key = "CHAT:issuer-conflict"
+        first = self.manager.process_message({
+            "message_id": "m1",
+            "chat_key": chat_key,
+            "sender": "Dealer A",
+            "message_text": "Sammaan 2028",
+            "timestamp": "2026-11-13T10:00:00",
+        })
+        second = self.manager.process_message({
+            "message_id": "m2",
+            "chat_key": chat_key,
+            "sender": "Dealer B",
+            "message_text": "Muthoot 2028",
+            "timestamp": "2026-11-13T10:01:00",
+        })
+
+        self.assertEqual(first.decision, AssignmentDecision.NEW_STACK)
+        self.assertEqual(second.decision, AssignmentDecision.NEW_STACK)
+        self.assertTrue(any(
+            match.conflict_reason and "Differing issuer" in match.conflict_reason
+            for match in second.candidate_matches
+        ))
+        self.assertEqual(
+            {stack.terms.issuer for stack in self.manager.get_active_stacks(chat_key)},
+            {"Sammaan", "Muthoot"},
+        )
+
+    def test_rating_conflict_opens_separate_stack(self):
+        chat_key = "CHAT:rating-conflict"
+        first = self.manager.process_message({
+            "message_id": "m1",
+            "chat_key": chat_key,
+            "sender": "Dealer A",
+            "message_text": "Sammaan AA+ 2028",
+            "timestamp": "2026-11-13T10:00:00",
+        })
+        second = self.manager.process_message({
+            "message_id": "m2",
+            "chat_key": chat_key,
+            "sender": "Dealer B",
+            "message_text": "Sammaan A 2028",
+            "timestamp": "2026-11-13T10:01:00",
+        })
+
+        self.assertEqual(first.decision, AssignmentDecision.NEW_STACK)
+        self.assertEqual(second.decision, AssignmentDecision.NEW_STACK)
+        self.assertTrue(any(
+            match.conflict_reason and "Differing credit rating" in match.conflict_reason
+            for match in second.candidate_matches
+        ))
+        self.assertEqual(
+            {stack.terms.credit_rating for stack in self.manager.get_active_stacks(chat_key)},
+            {"AA+", "A"},
+        )
 
 
 if __name__ == "__main__":

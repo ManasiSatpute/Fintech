@@ -3,7 +3,7 @@ import threading
 import unittest
 from unittest.mock import Mock, patch
 
-import app
+from bond_trade_extractor import app
 
 
 def context(context_id, start, snippet):
@@ -113,7 +113,7 @@ class AppExtractionTests(unittest.IsolatedAsyncioTestCase):
             ),
             (
                 {
-                    "deals": [{"status": "INITIATED"}],
+                    "deals": [{"status": "PENDING"}],
                     "prompt_version": "test",
                 },
                 {
@@ -144,7 +144,7 @@ class AppExtractionTests(unittest.IsolatedAsyncioTestCase):
             patch.object(
                 app.pipeline,
                 "validate_extraction",
-                return_value={"status": "INITIATED", "needs_review": True},
+                return_value={"status": "PENDING", "needs_review": True},
             ),
             patch.object(app.pipeline, "get_model_context_length", return_value=100),
         ):
@@ -161,7 +161,7 @@ class AppExtractionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report["media"], 2)
         self.assertEqual(report["system"], 1)
         self.assertEqual(report["skipped_on_parse"], 3)
-        self.assertEqual(report["deals_by_status"], {"INITIATED": 1})
+        self.assertEqual(report["deals_by_status"], {"PENDING": 1})
         self.assertEqual(report["needs_review_count"], 1)
         self.assertEqual(
             report["llm_usage"],
@@ -196,7 +196,7 @@ class AppExtractionTests(unittest.IsolatedAsyncioTestCase):
 
         with (
             patch.object(
-                app.db,
+                app.storage,
                 "persist_upload",
                 return_value={
                     "messages_stored": 1,
@@ -295,7 +295,7 @@ class AppExtractionTests(unittest.IsolatedAsyncioTestCase):
                 return_value=(
                     {
                         "deals": [{
-                            "status": "INITIATED",
+                            "status": "PENDING",
                             "buyer_text": "[PII_001]",
                         }],
                         "prompt_version": "test",

@@ -4,6 +4,10 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from scripts.baseline_report import pipeline
+from bond_trade_extractor.schema import DealExtraction
+from scripts.prototype import whatsapp_pipeline as WhatsApp_pipeline
+from pathlib import Path
+import re
 
 
 def response(content):
@@ -19,6 +23,28 @@ def response(content):
 
 
 class ExtractionSchemaTests(unittest.TestCase):
+    def test_canonical_schema_contract(self):
+        fields = set(DealExtraction.model_fields)
+        expected = {
+            "bond_identity_text", "isin_text", "issuer_text",
+            "maturity_text", "coupon_rate", "credit_rating",
+            "quantity_text", "ytm", "price", "settlement_text",
+            "owner_side", "buyer_text", "seller_text", "status",
+            "evidence", "evidence_message_ids", "stack_id",
+            "deal_time", "price_type", "spread", "action",
+        }
+        self.assertTrue(expected.issubset(fields))
+        ui = (
+            Path("src/bond_trade_extractor/static/index.html")
+            .read_text(encoding="utf-8")
+        )
+        for name in (
+            "buyer_text", "seller_text", "maturity_text",
+            "ytm", "quantity_text", "price", "settlement_text",
+        ):
+            self.assertIn(f"deal.{name}", ui)
+        self.assertNotIn("deal.yield_value", ui)
+        self.assertNotIn("deal.maturity_date", ui)
     def test_schema_fields_are_nullable_and_statuses_are_constrained(self):
         result = pipeline.ExtractionResult.model_validate({"deals": [{}]})
         deal = result.model_dump(mode="json")["deals"][0]
@@ -32,7 +58,7 @@ class ExtractionSchemaTests(unittest.TestCase):
             "deals": [
                 {
                     "bond_identity_text": "7.20% Synthetic Bond 2030",
-                    "status": "INITIATED",
+                    "status": "PENDING",
                     "settlement_text": None,
                 }
             ]
@@ -53,7 +79,10 @@ class ExtractionSchemaTests(unittest.TestCase):
                 )
 
         self.assertEqual(len(result["deals"]), 1)
-        self.assertEqual(result["prompt_version"], pipeline.PROMPT_VERSION)
+        self.assertEqual(
+            result["prompt_version"],
+            pipeline.get_prompt_version(),
+        )
         self.assertEqual(result["deals"][0]["settlement_text"], None)
         self.assertEqual(tokens["attempts"], 2)
         self.assertEqual(tokens["total_tokens"], 30)
@@ -82,7 +111,7 @@ class ExtractionSchemaTests(unittest.TestCase):
         self.assertTrue(result["correlation_id"])
         self.assertNotIn("DISCARDED", result)
         self.assertEqual(result["error"], "Model extraction failed. Retry or check the model service.")
-        self.assertEqual(result["prompt_version"], pipeline.PROMPT_VERSION)
+        self.assertEqual(result["prompt_version"], pipeline.get_prompt_version())
         self.assertEqual(tokens["attempts"], 1)
 
     def test_provider_exception_details_are_not_returned_or_retried_in_prompt(self):
@@ -109,7 +138,7 @@ class ExtractionSchemaTests(unittest.TestCase):
     def test_legacy_validator_does_not_add_t1_or_december_31(self):
         deal = pipeline.validate_extraction({
             "bond_identity_text": "Synthetic Bond",
-            "status": "INITIATED",
+            "status": "PENDING",
         })
         self.assertIsNone(deal["settlement_text"])
         self.assertIsNone(deal["maturity_text"])

@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import db
+from bond_trade_extractor import db
 
 
 class DatabaseSchemaTests(unittest.TestCase):
@@ -122,7 +122,7 @@ class DatabaseSchemaTests(unittest.TestCase):
                 "synthetic-source-hash",
                 "synthetic-bond-id",
                 "Synthetic Buyer",
-                "NEGOTIATING",
+                "PENDING",
                 "2026-10-26T10:00:00",
                 "2026-10-26T10:01:00",
                 "synthetic-context-id",
@@ -178,7 +178,7 @@ class DatabaseSchemaTests(unittest.TestCase):
         try:
             transaction = conn.execute(
                 """
-                SELECT transaction_id, bond_id, buyer, status, identification_status
+                SELECT transaction_id, bond_id, buyer_text, status, identification_status
                 FROM transactions
                 """
             ).fetchone()
@@ -207,8 +207,8 @@ class DatabaseSchemaTests(unittest.TestCase):
         self.assertEqual(version, db.SCHEMA_VERSION)
         self.assertEqual(transaction["transaction_id"], "synthetic-transaction-id")
         self.assertEqual(transaction["bond_id"], "synthetic-bond-id")
-        self.assertEqual(transaction["buyer"], "Synthetic Buyer")
-        self.assertEqual(transaction["status"], "NEGOTIATING")
+        self.assertEqual(transaction["buyer_text"], "Synthetic Buyer")
+        self.assertEqual(transaction["status"], "PENDING")
         self.assertIsNone(transaction["identification_status"])
         self.assertEqual(linked_message["message_id"], "synthetic-message-id")
         self.assertEqual(counts, {

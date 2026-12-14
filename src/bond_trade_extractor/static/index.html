@@ -1,0 +1,1635 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Bond Trade Extraction</title>
+
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+
+<body>
+
+  <!-- Top Header -->
+  <header>
+    <div>
+      <div class="brand-title">Bond Trade Extraction</div>
+      <div class="brand-subtitle">
+        Structured SQL Records from WhatsApp Chat Exports
+      </div>
+    </div>
+
+    <div class="header-actions">
+      <button class="btn btn-secondary" onclick="openDbViewer()">
+        Database Records
+      </button>
+
+      <button class="btn btn-secondary" onclick="resetChat()">
+        Clear Chat
+      </button>
+    </div>
+  </header>
+
+  <div
+    class="provider-notice"
+    id="providerNotice"
+    role="status"
+    aria-live="polite"
+    hidden
+  ></div>
+
+  <!-- Main Chat Flow -->
+  <main>
+    <div class="chat-stream" id="chatStream">
+
+      <div class="chat-message assistant">
+        <div class="avatar avatar-assistant">AI</div>
+
+        <div class="message-content">
+          <div class="bubble bubble-assistant">
+            <strong>Bond Trade Extraction System</strong><br>
+
+            Upload a WhatsApp chat export (.txt or .json)
+            using the attachment button below.
+
+            <ol style="margin: 8px 0 0 18px; line-height: 1.6;">
+              <li>Parse raw chat export and stitch messages</li>
+              <li>Filter noise and detect trade negotiation bursts</li>
+              <li>Extract bond terms, parties, quantity, price, and settlement</li>
+              <li>Review extracted deals before storing them in the database</li>
+            </ol>
+          </div>
+
+          <div class="message-time">System ready</div>
+        </div>
+      </div>
+
+    </div>
+  </main>
+
+  <!-- Input Bar -->
+  <div class="input-bar">
+    <div class="input-container">
+
+      <input
+        type="file"
+        id="fileUploadInput"
+        accept=".txt,.json,.log"
+        style="display: none;"
+        onchange="handleFileUpload(this.files[0])"
+      >
+
+      <button
+        class="btn-attach"
+        onclick="document.getElementById('fileUploadInput').click()"
+        title="Select chat export file"
+      >
+        <svg
+          class="file-icon-svg"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+        >
+          <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"></path>
+        </svg>
+      </button>
+
+      <input
+        type="text"
+        class="text-input-field"
+        placeholder="Select a WhatsApp chat export file (.txt or .json)..."
+        readonly
+        onclick="document.getElementById('fileUploadInput').click()"
+      >
+
+    </div>
+  </div>
+
+  <!-- Database Inspector Modal -->
+  <div class="modal-backdrop" id="dbModal">
+
+    <div class="modal-dialog">
+
+      <div class="modal-header">
+        <h2>Database Records</h2>
+
+        <button
+          class="modal-close-btn"
+          onclick="closeDbViewer()"
+        >
+          &times;
+        </button>
+      </div>
+
+      <div class="modal-nav">
+
+        <button
+          class="nav-tab active"
+          id="tabTransactions"
+          onclick="switchTab('transactions')"
+        >
+          Transactions (<span id="countTx">0</span>)
+        </button>
+
+        <button
+          class="nav-tab"
+          id="tabBonds"
+          onclick="switchTab('bonds')"
+        >
+          Bonds (<span id="countBonds">0</span>)
+        </button>
+
+        <button
+          class="nav-tab"
+          id="tabMessages"
+          onclick="switchTab('messages')"
+        >
+          Messages (<span id="countMsgs">0</span>)
+        </button>
+
+      </div>
+
+      <div class="modal-content" id="modalTableBody">
+        <p style="color: var(--text-tertiary);">
+          Loading records...
+        </p>
+      </div>
+
+    </div>
+  </div>
+
+  <script>
+    let currentUploadId = null;
+    let databaseCache = null;
+    let activeTab = 'transactions';
+    let currentParsedMessages = [];
+    let currentExtractions = [];
+    let currentReviewStates = {};
+    let activeDealIndex = null;
+    let providerPolicyPromise = null;
+
+    function loadProviderPolicy() {
+      if (!providerPolicyPromise) {
+        providerPolicyPromise = fetch('/llm/notice')
+          .then(async response => {
+            if (!response.ok) {
+              throw new Error('Could not verify the configured LLM provider.');
+            }
+            return response.json();
+          })
+          .then(policy => {
+            const notice = document.getElementById('providerNotice');
+            if (policy.remote) {
+              notice.textContent =
+                `Chat text is sent to ${policy.provider_host}.`;
+              notice.hidden = false;
+            }
+            return policy;
+          });
+      }
+      return providerPolicyPromise;
+    }
+
+    loadProviderPolicy().catch(() => {
+      const notice = document.getElementById('providerNotice');
+      notice.textContent =
+        'Could not verify LLM provider settings. Upload is disabled.';
+      notice.hidden = false;
+    });
+
+    function scrollToBottom() {
+      window.scrollTo({
+        top: document.body.scrollHeight,
+        behavior: 'smooth'
+      });
+    }
+
+    function resetChat() {
+      closeReviewPanel();
+      currentUploadId = null;
+      currentParsedMessages = [];
+      currentExtractions = [];
+      currentReviewStates = {};
+
+      document.getElementById('chatStream').innerHTML = `
+        <div class="chat-message assistant">
+          <div class="avatar avatar-assistant">AI</div>
+
+          <div class="message-content">
+            <div class="bubble bubble-assistant">
+              Chat session cleared. Upload a WhatsApp chat export
+              (.txt or .json) to begin.
+            </div>
+
+            <div class="message-time">
+              ${new Date().toLocaleTimeString()}
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function appendMessage(htmlContent, isUser = false) {
+      const container = document.getElementById('chatStream');
+
+      const div = document.createElement('div');
+
+      div.className = `chat-message ${
+        isUser ? 'user' : 'assistant'
+      }`;
+
+      const timeStr = new Date().toLocaleTimeString();
+
+      const avatarHtml = isUser
+        ? `<div class="avatar avatar-user">You</div>`
+        : `<div class="avatar avatar-assistant">AI</div>`;
+
+      div.innerHTML = `
+        ${avatarHtml}
+
+        <div class="message-content">
+          <div class="bubble ${
+            isUser ? 'bubble-user' : 'bubble-assistant'
+          }">
+            ${htmlContent}
+          </div>
+
+          <div class="message-time">
+            ${timeStr}
+          </div>
+        </div>
+      `;
+
+      container.appendChild(div);
+
+      scrollToBottom();
+
+      return div;
+    }
+
+    function showStatus(text) {
+      removeStatus();
+
+      const container = document.getElementById('chatStream');
+
+      const div = document.createElement('div');
+
+      div.className = 'chat-message assistant';
+      div.id = 'statusMsg';
+
+      div.innerHTML = `
+        <div class="avatar avatar-assistant">AI</div>
+
+        <div class="message-content">
+          <div class="bubble bubble-assistant">
+            <span class="loading-pulse">
+              ${escapeHtml(text)}
+            </span>
+          </div>
+        </div>
+      `;
+
+      container.appendChild(div);
+
+      scrollToBottom();
+    }
+
+    function removeStatus() {
+      const el = document.getElementById('statusMsg');
+
+      if (el) {
+        el.remove();
+      }
+    }
+
+    async function apiErrorMessage(response) {
+      try {
+        const body = await response.json();
+        if (typeof body.detail === 'string') return body.detail;
+      } catch (_) {}
+      return response.statusText || 'The request failed.';
+    }
+
+    function showExtractionStatus() {
+      removeStatus();
+      const container = document.getElementById('chatStream');
+      const div = document.createElement('div');
+      div.className = 'chat-message assistant';
+      div.id = 'statusMsg';
+      div.innerHTML = `
+        <div class="avatar avatar-assistant">AI</div>
+        <div class="message-content">
+          <div class="bubble bubble-assistant extraction-progress">
+            <strong>Extracting deals with AI</strong>
+            <progress id="extractProgressBar" value="0" max="1"></progress>
+            <div id="extractProgressText" aria-live="polite">Context 0 of 0</div>
+            <div id="extractElapsed">Elapsed: 0s</div>
+            <div id="extractFailureCount">Failed contexts: 0</div>
+            <ul id="extractFailureList"></ul>
+            <div id="extractNoProgressWarning" role="status" hidden>
+              Extraction is taking longer than expected without new progress.
+            </div>
+            <div id="extractCancelError" role="alert" hidden></div>
+            <button type="button" class="btn btn-secondary" id="cancelExtraction">
+              Cancel
+            </button>
+          </div>
+        </div>
+      `;
+      container.appendChild(div);
+      scrollToBottom();
+    }
+
+    function updateExtractionStatus(progress) {
+      const total = Number(progress.contexts_total) || 0;
+      const done = Number(progress.contexts_done) || 0;
+      const progressBar = document.getElementById('extractProgressBar');
+      progressBar.max = Math.max(total, 1);
+      progressBar.value = Math.min(done, progressBar.max);
+      document.getElementById('extractProgressText').textContent =
+        `Context ${done} of ${total}`;
+      document.getElementById('extractElapsed').textContent =
+        `Elapsed: ${Math.floor(progress.elapsed_seconds || 0)}s`;
+
+      const errors = progress.context_errors || [];
+      document.getElementById('extractFailureCount').textContent =
+        `Failed contexts: ${progress.contexts_failed || 0}`;
+      document.getElementById('extractFailureList').innerHTML = errors.map(error =>
+        `<li><strong>${escapeHtml(error.chat_name || error.context_id || 'Context')}</strong>: ` +
+        `${escapeHtml(error.error_category || error.error || 'Extraction failed')}</li>`
+      ).join('');
+    }
+
+    async function handleFileUpload(file) {
+      if (!file) return;
+
+      const fileInput = document.getElementById('fileUploadInput');
+      let policy;
+      try {
+        policy = await loadProviderPolicy();
+      } catch (error) {
+        appendMessage(
+          '<strong>Provider Error:</strong> Could not verify LLM settings. No chat was uploaded.'
+        );
+        fileInput.value = '';
+        return;
+      }
+      if (policy.remote && !policy.allowed) {
+        appendMessage(
+          '<strong>Hosted inference is disabled by the server configuration.</strong>'
+        );
+        fileInput.value = '';
+        return;
+      }
+      if (policy.require_confirmation) {
+        const confirmationKey =
+          `hosted-llm-confirmed:${policy.provider}:${policy.provider_host}`;
+        try {
+          if (sessionStorage.getItem(confirmationKey) !== 'confirmed') {
+            const confirmed = window.confirm(
+              `Chat text is sent to ${policy.provider_host}. Continue?`
+            );
+            if (!confirmed) {
+              fileInput.value = '';
+              return;
+            }
+            sessionStorage.setItem(confirmationKey, 'confirmed');
+          }
+        } catch (error) {
+          appendMessage(
+            '<strong>Provider Error:</strong> Could not save the session confirmation. No chat was uploaded.'
+          );
+          fileInput.value = '';
+          return;
+        }
+      }
+
+      // 1. User Message: Uploaded file
+      const sizeKb = (file.size / 1024).toFixed(1);
+
+      const userHtml = `
+        <div class="file-attachment-card">
+
+          <svg
+            class="file-icon-svg"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+          >
+            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+            <polyline points="14 2 14 8 20 8"></polyline>
+          </svg>
+
+          <div>
+            <div class="file-meta-name">
+              ${escapeHtml(file.name)}
+            </div>
+
+            <div class="file-meta-sub">
+              ${sizeKb} KB • WhatsApp Export
+            </div>
+          </div>
+
+        </div>
+      `;
+
+      appendMessage(userHtml, true);
+
+      // 2. Parse Step
+      showStatus("Parsing messages from export...");
+
+      const formData = new FormData();
+
+      formData.append("file", file);
+
+      try {
+        const uploadRes = await fetch("/upload", {
+          method: "POST",
+          body: formData
+        });
+
+        if (!uploadRes.ok) {
+          throw new Error(await apiErrorMessage(uploadRes));
+        }
+
+        const data = await uploadRes.json();
+
+        removeStatus();
+        appendMessage(`Parsed ${escapeHtml(data.parsed_count ?? 0)} messages.`);
+
+        await runPipeline(data);
+
+      } catch (err) {
+        removeStatus();
+
+        appendMessage(`
+          <strong>Upload Error:</strong>
+          ${escapeHtml(err.message)}
+        `);
+      }
+    }
+
+    async function runPipeline(uploadData) {
+      currentUploadId = uploadData.upload_id;
+      currentParsedMessages = uploadData.messages || [];
+      showExtractionStatus();
+      let cancelRequested = false;
+      const cancelButton = document.getElementById('cancelExtraction');
+      cancelButton.disabled = true;
+      cancelButton.addEventListener('click', async () => {
+        if (cancelRequested) return;
+        cancelRequested = true;
+        cancelButton.disabled = true;
+        cancelButton.textContent = 'Cancelling...';
+        try {
+          const response = await fetch(
+            `/extract/${currentUploadId}/cancel`,
+            { method: 'POST' },
+          );
+          if (!response.ok) throw new Error(await apiErrorMessage(response));
+        } catch (error) {
+          cancelRequested = false;
+          cancelButton.disabled = false;
+          cancelButton.textContent = 'Cancel';
+          const cancelError = document.getElementById('extractCancelError');
+          cancelError.textContent = `Could not cancel extraction: ${error.message}`;
+          cancelError.hidden = false;
+        }
+      });
+
+      try {
+        const startResponse = await fetch(
+          `/extract/${currentUploadId}`,
+          { method: 'POST' },
+        );
+        if (!startResponse.ok) {
+          throw new Error(await apiErrorMessage(startResponse));
+        }
+        await startResponse.json();
+        cancelButton.disabled = false;
+
+        let lastProgressAt = Date.now();
+        let lastCompleted = 0;
+        while (true) {
+          const progressResponse = await fetch(
+            `/extract/${currentUploadId}/progress`,
+            { cache: 'no-store' },
+          );
+          if (!progressResponse.ok) {
+            throw new Error(await apiErrorMessage(progressResponse));
+          }
+          const progress = await progressResponse.json();
+          if (progress.contexts_done > lastCompleted) {
+            lastCompleted = progress.contexts_done;
+            lastProgressAt = Date.now();
+          }
+          updateExtractionStatus(progress);
+          const noProgress =
+            Date.now() - lastProgressAt >
+            (progress.no_progress_timeout_seconds) * 1000;
+          document.getElementById('extractNoProgressWarning').hidden =
+            !noProgress;
+
+          if (progress.state === 'done') {
+            const extractData = progress.result;
+            removeStatus();
+            currentExtractions = extractData.extractions || [];
+            currentReviewStates = {};
+            const chatStream = document.getElementById('chatStream');
+            chatStream.innerHTML = '';
+            appendMessage(renderReviewScreen(extractData));
+            bindReviewControls();
+            renderReviewRows();
+            return;
+          }
+          if (progress.state === 'cancelled') {
+            removeStatus();
+            const failedErrors = (progress.context_errors || []).map(error =>
+              `<li><strong>${escapeHtml(error.chat_name || error.context_id || 'Context')}</strong>: ` +
+              `${escapeHtml(error.error_category || error.error || 'Extraction failed')}</li>`
+            ).join('');
+            appendMessage(
+              `Extraction cancelled after ${progress.contexts_done} of ` +
+              `${progress.contexts_total} contexts. ` +
+              `${progress.contexts_failed} failed.` +
+              (failedErrors ? `<ul>${failedErrors}</ul>` : ''),
+            );
+            return;
+          }
+          if (progress.state === 'failed') {
+            throw new Error(progress.error || 'Extraction job failed.');
+          }
+          await new Promise(resolve => window.setTimeout(resolve, 1000));
+        }
+      } catch (err) {
+        removeStatus();
+
+        appendMessage(`
+          <strong>Extraction Error:</strong>
+          ${escapeHtml(err.message)}
+        `);
+      }
+    }
+
+    function renderReviewScreen(extractData) {
+      const deals = currentExtractions.filter(deal => !deal.extraction_failed);
+      const failedCount = extractData.failed ??
+        currentExtractions.filter(deal => deal.extraction_failed).length;
+      const needsReview = deals.filter(deal => deal.needs_review).length;
+      return `
+        <section class="review-screen">
+          <div class="review-summary">
+            ${escapeHtml(extractData.messages_parsed ?? 0)} messages parsed ·
+            ${deals.length} deals found ·
+            ${needsReview} needing review ·
+            ${failedCount} failed contexts
+          </div>
+          <div class="review-toolbar">
+            <button type="button" class="btn btn-secondary" id="acceptAllUnflagged">
+              Accept all unflagged deals
+            </button>
+          </div>
+          <div class="review-error" id="reviewError" role="alert" hidden></div>
+          <div class="table-wrapper review-table-wrapper">
+            <table class="data-table review-table">
+              <thead>
+                <tr>
+                  <th>Bond/Issuer</th>
+                  <th>Price</th>
+                  <th>YTM</th>
+                  <th>Quantity</th>
+                  <th>Side</th>
+                  <th>Status</th>
+                  <th>Flag</th>
+                  <th>Review state</th>
+                </tr>
+              </thead>
+              <tbody id="reviewTableBody"></tbody>
+            </table>
+          </div>
+          <div id="failedContexts"></div>
+          <div class="review-footer">
+            <button type="button" class="btn btn-primary" id="storeReviewedDeals">
+              Store 0 reviewed deals
+            </button>
+            <span id="reviewCounts"></span>
+          </div>
+          <div id="storeResult" aria-live="polite"></div>
+        </section>
+      `;
+    }
+
+    function getFlagReasons(deal) {
+      const reasons = [];
+      if (deal.needs_review) reasons.push('Needs review');
+      const identificationStatus = deal.identification?.status;
+      if (!['primary_isin_match', 'secondary_issuer_match'].includes(identificationStatus)) {
+        reasons.push('Unidentified bond');
+      }
+      if (
+        (deal.price === null || deal.price === undefined || deal.price === '') &&
+        (deal.ytm === null || deal.ytm === undefined || deal.ytm === '')
+      ) {
+        reasons.push('Missing price and YTM');
+      }
+      return reasons;
+    }
+
+    function reviewStateBadge(state) {
+      if (state === 'reviewed') {
+        return '<span class="badge badge-reviewed">Reviewed</span>';
+      }
+      if (state === 'rejected') {
+        return '<span class="badge badge-rejected">Rejected</span>';
+      }
+      return '<span class="badge badge-not-reviewed">Not reviewed</span>';
+    }
+
+    function renderReviewRows() {
+      const tbody = document.getElementById('reviewTableBody');
+      if (!tbody) return;
+      const deals = currentExtractions
+        .filter(deal => !deal.extraction_failed)
+        .slice()
+        .sort((left, right) => {
+          const leftFlagged = getFlagReasons(left).length > 0;
+          const rightFlagged = getFlagReasons(right).length > 0;
+          return Number(rightFlagged) - Number(leftFlagged) ||
+            left.deal_index - right.deal_index;
+        });
+      tbody.innerHTML = deals.map(deal => {
+        const index = Number(deal.deal_index);
+        const status = deal.status || 'PENDING';
+        const identity = deal.bond_identity_text || deal.issuer_text || 'Bond unspecified';
+        const side = deal.owner_side ||
+          (deal.buyer_text && deal.seller_text
+            ? `${deal.buyer_text} / ${deal.seller_text}`
+            : deal.buyer_text
+              ? `BUY · ${deal.buyer_text}`
+              : deal.seller_text
+                ? `SELL · ${deal.seller_text}`
+                : '—');
+        const reasons = getFlagReasons(deal);
+        return `
+          <tr class="review-row${reasons.length ? ' is-flagged' : ''}"
+              data-deal-index="${index}" tabindex="0"
+              aria-label="Review ${escapeHtml(identity)}">
+            <td data-label="Bond/Issuer">${escapeHtml(identity)}</td>
+            <td data-label="Price">${escapeHtml(deal.price ?? '—')}</td>
+            <td data-label="YTM">${escapeHtml(deal.ytm ?? '—')}</td>
+            <td data-label="Quantity">${escapeHtml(deal.quantity_text || '—')}</td>
+            <td data-label="Side">${escapeHtml(side)}</td>
+            <td data-label="Status">
+              <span class="badge ${statusBadgeClass(status)}">${escapeHtml(status)}</span>
+            </td>
+            <td data-label="Flag">${escapeHtml(reasons.join(' · ') || '—')}</td>
+            <td data-label="Review state">${reviewStateBadge(currentReviewStates[index])}</td>
+          </tr>
+        `;
+      }).join('');
+
+      const failedDeals = currentExtractions.filter(deal => deal.extraction_failed);
+      const failedContainer = document.getElementById('failedContexts');
+      failedContainer.innerHTML = failedDeals.length
+        ? `<details class="failed-contexts">
+            <summary>Failed contexts (${failedDeals.length})</summary>
+            <div class="failed-context-list">
+              ${failedDeals.map(deal => `
+                <div class="failed-context">
+                  <strong>${escapeHtml(deal.chat_name || deal.chat_key || 'Failed context')}</strong>
+                  <span>${escapeHtml([
+                    deal.error || 'Extraction failed for this context.',
+                    deal.error_category,
+                  ].filter(Boolean).join(' · '))}</span>
+                </div>
+              `).join('')}
+            </div>
+          </details>`
+        : '';
+      updateReviewCounts();
+    }
+
+    function updateReviewCounts() {
+      const rows = currentExtractions.filter(deal => !deal.extraction_failed);
+      const reviewed = rows.filter(deal =>
+        currentReviewStates[deal.deal_index] === 'reviewed'
+      ).length;
+      const rejected = rows.filter(deal =>
+        currentReviewStates[deal.deal_index] === 'rejected'
+      ).length;
+      const notReviewed = rows.length - reviewed - rejected;
+      const storeButton = document.getElementById('storeReviewedDeals');
+      const reviewCounts = document.getElementById('reviewCounts');
+      if (storeButton) {
+        storeButton.textContent = `Store ${reviewed} reviewed deals`;
+        storeButton.disabled = reviewed === 0;
+      }
+      if (reviewCounts) {
+        reviewCounts.textContent =
+          `${notReviewed} not reviewed and ${rejected} rejected will not be stored`;
+      }
+    }
+
+    function bindReviewControls() {
+      const tbody = document.getElementById('reviewTableBody');
+      tbody.addEventListener('click', event => {
+        const row = event.target.closest('tr[data-deal-index]');
+        if (row) openReviewPanel(Number(row.dataset.dealIndex));
+      });
+      tbody.addEventListener('keydown', event => {
+        if (event.key !== 'Enter' && event.key !== ' ') return;
+        const row = event.target.closest('tr[data-deal-index]');
+        if (!row) return;
+        event.preventDefault();
+        openReviewPanel(Number(row.dataset.dealIndex));
+      });
+      document.getElementById('acceptAllUnflagged').addEventListener(
+        'click',
+        acceptAllUnflagged,
+      );
+      document.getElementById('storeReviewedDeals').addEventListener(
+        'click',
+        storeReviewedDeals,
+      );
+    }
+
+    async function requestReviewState(dealIndex, state) {
+      const response = await fetch(
+        `/deals/${currentUploadId}/${dealIndex}/review`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ state }),
+        },
+      );
+      if (!response.ok) throw new Error(await apiErrorMessage(response));
+      return response.json();
+    }
+
+    async function acceptAllUnflagged() {
+      const candidates = currentExtractions.filter(deal =>
+        !deal.extraction_failed &&
+        !getFlagReasons(deal).length &&
+        currentReviewStates[deal.deal_index] !== 'rejected'
+      );
+      const results = await Promise.allSettled(candidates.map(deal =>
+          requestReviewState(deal.deal_index, 'reviewed')
+        ));
+      results.forEach((result, index) => {
+        if (result.status === 'fulfilled') {
+          currentReviewStates[candidates[index].deal_index] = 'reviewed';
+        }
+      });
+      renderReviewRows();
+      const failedResult = results.find(result => result.status === 'rejected');
+      showReviewError(failedResult ? failedResult.reason.message : '');
+    }
+
+    async function storeReviewedDeals() {
+      const verifiedIndices = currentExtractions
+        .filter(deal =>
+          !deal.extraction_failed &&
+          currentReviewStates[deal.deal_index] === 'reviewed'
+        )
+        .map(deal => deal.deal_index);
+      if (!verifiedIndices.length) return;
+      const button = document.getElementById('storeReviewedDeals');
+      button.disabled = true;
+      showReviewError('');
+      try {
+        const response = await fetch(`/store/${currentUploadId}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ verified_indices: verifiedIndices }),
+        });
+        if (!response.ok) {
+          throw new Error(await apiErrorMessage(response));
+        }
+        const result = await response.json();
+        document.getElementById('storeResult').innerHTML = `
+          <div class="store-result">
+            ${result.already_stored
+              ? `<strong>Already stored</strong> — no records changed. This extraction was not applied; ${escapeHtml(result.transactions_skipped)} transaction(s) and ${escapeHtml(result.identification_skipped)} identification result(s) were skipped.`
+              : `<strong>Stored successfully</strong> — ${escapeHtml(result.deals_stored)} deals saved, ${escapeHtml(result.deals_skipped)} skipped, ${escapeHtml(result.messages_stored)} messages, and ${escapeHtml(result.bonds_stored)} bonds saved to database.`}
+            <button type="button" class="btn btn-primary" id="viewDatabaseAfterStore">
+              View Database Records
+            </button>
+          </div>
+        `;
+        document.getElementById('viewDatabaseAfterStore').addEventListener(
+          'click',
+          openDbViewer,
+        );
+      } catch (error) {
+        showReviewError(error.message);
+      } finally {
+        updateReviewCounts();
+      }
+    }
+
+    function showReviewError(message) {
+      ['reviewError', 'panelError'].forEach(id => {
+        const errorElement = document.getElementById(id);
+        if (!errorElement) return;
+        errorElement.textContent = message;
+        errorElement.hidden = !message;
+      });
+    }
+
+    function openReviewPanel(dealIndex) {
+      closeReviewPanel();
+      activeDealIndex = dealIndex;
+      const deal = currentExtractions.find(item => item.deal_index === dealIndex);
+      if (!deal) return;
+      const identification = deal.identification || {};
+      const candidateIsins = Array.isArray(identification.candidate_isins)
+        ? identification.candidate_isins
+        : [];
+      const fieldInput = (field, label, value, type = 'text') => `
+        <label class="review-field">
+          <span>${label}</span>
+          <input type="${type}" data-review-field="${field}"
+                 value="${escapeHtml(value ?? '')}" ${type === 'number' ? 'step="any"' : ''}>
+        </label>
+      `;
+      const statusOptions = [
+        'PENDING', 'REJECTED', 'CONCLUDED',
+      ];
+      const statusSelect = `
+        <label class="review-field">
+          <span>Status</span>
+          <select data-review-field="status">
+            ${statusOptions.map(status => `
+              <option value="${status}"${deal.status === status ? ' selected' : ''}>
+                ${status}
+              </option>
+            `).join('')}
+          </select>
+        </label>
+      `;
+      const ownerSelect = `
+        <label class="review-field">
+          <span>Owner side</span>
+          <select data-review-field="owner_side">
+            <option value=""${!deal.owner_side ? ' selected' : ''}>Not set</option>
+            ${['BUY', 'SELL', 'UNKNOWN'].map(side => `
+              <option value="${side}"${deal.owner_side === side ? ' selected' : ''}>${side}</option>
+            `).join('')}
+          </select>
+        </label>
+      `;
+      const backdrop = document.createElement('div');
+      backdrop.className = 'review-drawer-backdrop';
+      backdrop.id = 'reviewDrawerBackdrop';
+      backdrop.innerHTML = `
+        <aside class="review-drawer" role="dialog" aria-modal="true"
+               aria-labelledby="reviewDrawerTitle">
+          <div class="review-drawer-header">
+            <div>
+              <h2 id="reviewDrawerTitle">Review deal</h2>
+              <span>${escapeHtml(deal.chat_name || deal.chat_key || '')}</span>
+            </div>
+            <button type="button" class="modal-close-btn" id="closeReviewDrawer"
+                    aria-label="Close review panel">&times;</button>
+          </div>
+          <div class="review-error" id="panelError" role="alert" hidden></div>
+          <div class="review-drawer-content">
+            <section class="review-editor">
+              <h3>Deal details</h3>
+              <form id="dealEditForm">
+                <div class="review-form-grid">
+                  ${fieldInput('isin_text', 'Optional ISIN', deal.isin_text)}
+                  ${fieldInput('issuer_text', 'Issuer', deal.issuer_text)}
+                  ${fieldInput('maturity_text', 'Maturity', deal.maturity_text)}
+                  ${fieldInput('coupon_rate', 'Coupon rate', deal.coupon_rate, 'number')}
+                  ${fieldInput('credit_rating', 'Credit rating', deal.credit_rating)}
+                  ${fieldInput('quantity_text', 'Quantity', deal.quantity_text)}
+                  ${fieldInput('ytm', 'YTM', deal.ytm)}
+                  ${fieldInput('price', 'Price', deal.price, 'number')}
+                  ${fieldInput('settlement_text', 'Settlement', deal.settlement_text)}
+                  ${ownerSelect}
+                  ${fieldInput('buyer_text', 'Buyer', deal.buyer_text)}
+                  ${fieldInput('seller_text', 'Seller', deal.seller_text)}
+                  ${statusSelect}
+                </div>
+                ${candidateIsins.length
+                  ? `<label class="review-field">
+                       <span>Reference candidates</span>
+                       <select id="candidateIsinSelect">
+                         <option value="">Choose an ISIN</option>
+                         ${candidateIsins.map(isin => `
+                           <option value="${escapeHtml(isin)}">${escapeHtml(isin)}</option>
+                         `).join('')}
+                       </select>
+                     </label>`
+                  : ''}
+              </form>
+              <div class="identification-result">
+                <h3>Bond identification</h3>
+                ${identification.status
+                  ? `<span class="badge ${statusBadgeClass(identification.status)}">${escapeHtml(identification.status)}</span>`
+                  : '<span class="badge badge-incomplete">Unavailable</span>'}
+                <p>${escapeHtml(identification.explanation || '')}</p>
+                ${identification.matched_isin
+                  ? `<p>Matched ISIN: ${escapeHtml(identification.matched_isin)}</p>`
+                  : ''}
+                ${candidateIsins.length
+                  ? `<p>Candidates: ${escapeHtml(candidateIsins.join(', '))}</p>`
+                  : ''}
+              </div>
+            </section>
+            <section class="review-source">
+              <h3>Source messages</h3>
+              <div class="source-message-ids">
+                Message IDs: ${escapeHtml(
+                  Array.isArray(deal.message_ids) ? deal.message_ids.join(', ') : '—'
+                )}
+              </div>
+              <div class="source-snippet">${renderSourceSnippet(deal)}</div>
+            </section>
+          </div>
+          <div class="review-drawer-actions">
+            <button type="button" class="btn btn-primary" id="saveDealEdits">Save edits</button>
+            <button type="button" class="btn btn-secondary" id="acceptDeal">Accept</button>
+            <button type="button" class="btn btn-secondary" id="rejectDeal">Reject</button>
+            <button type="button" class="btn btn-secondary" id="closeReviewDrawerFooter">Close</button>
+          </div>
+        </aside>
+      `;
+      backdrop.addEventListener('click', event => {
+        if (event.target === backdrop) closeReviewPanel();
+      });
+      document.body.appendChild(backdrop);
+      document.getElementById('closeReviewDrawer').addEventListener('click', closeReviewPanel);
+      document.getElementById('closeReviewDrawerFooter').addEventListener('click', closeReviewPanel);
+      document.getElementById('dealEditForm').querySelectorAll('[data-review-field]').forEach(input => {
+        input.addEventListener('input', () => input.dataset.dirty = 'true');
+        input.addEventListener('change', () => input.dataset.dirty = 'true');
+      });
+      const candidateSelect = document.getElementById('candidateIsinSelect');
+      if (candidateSelect) {
+        candidateSelect.addEventListener('change', () => {
+          if (!candidateSelect.value) return;
+          const isinInput = document.querySelector('[data-review-field="isin_text"]');
+          isinInput.value = candidateSelect.value;
+          isinInput.dataset.dirty = 'true';
+        });
+      }
+      document.getElementById('saveDealEdits').addEventListener('click', saveDealEdits);
+      document.getElementById('acceptDeal').addEventListener('click', () =>
+        updateDealReviewState(dealIndex, 'reviewed')
+      );
+      document.getElementById('rejectDeal').addEventListener('click', () =>
+        updateDealReviewState(dealIndex, 'rejected')
+      );
+      document.addEventListener('keydown', handleReviewPanelKeydown);
+      const firstInput = document.querySelector('#dealEditForm [data-review-field]');
+      if (firstInput) firstInput.focus();
+    }
+
+    function renderSourceSnippet(deal) {
+      const evidence = deal.evidence && typeof deal.evidence === 'object'
+        ? deal.evidence
+        : {};
+      const fieldsByCitation = {};
+      Object.entries(evidence).forEach(([field, citations]) => {
+        if (!Array.isArray(citations)) return;
+        citations.forEach(citation => {
+          const key = String(citation);
+          fieldsByCitation[key] = fieldsByCitation[key] || [];
+          fieldsByCitation[key].push(field);
+        });
+      });
+      const snippet = typeof deal.snippet_text === 'string' ? deal.snippet_text : '';
+      return snippet.split(/\r?\n/).map(line => {
+        const match = line.match(/^\s*(#\d+)\s+(.*)$/);
+        if (!match) return `<div class="source-line">${escapeHtml(line)}</div>`;
+        const citedFields = fieldsByCitation[match[1]] || [];
+        return `
+          <div class="source-line${citedFields.length ? ' has-evidence' : ''}">
+            <span class="source-line-number">${escapeHtml(match[1])}</span>
+            <span>${escapeHtml(match[2])}</span>
+            ${citedFields.length
+              ? `<span class="source-evidence-tags">${citedFields.map(field => `<span>${escapeHtml(field)}</span>`).join('')}</span>`
+              : ''}
+          </div>
+        `;
+      }).join('');
+    }
+
+    function handleReviewPanelKeydown(event) {
+      if (event.key === 'Escape') closeReviewPanel();
+    }
+
+    function closeReviewPanel() {
+      const backdrop = document.getElementById('reviewDrawerBackdrop');
+      if (backdrop) backdrop.remove();
+      document.removeEventListener('keydown', handleReviewPanelKeydown);
+      const closedDealIndex = activeDealIndex;
+      activeDealIndex = null;
+      if (closedDealIndex !== null) {
+        const row = document.querySelector(
+          `#reviewTableBody tr[data-deal-index="${closedDealIndex}"]`
+        );
+        if (row) row.focus();
+      }
+    }
+
+    function parseNumericEdit(value) {
+      if (value.trim() === '') return null;
+      const parsed = Number(value);
+      if (!Number.isFinite(parsed)) throw new Error('Enter a valid number.');
+      return parsed;
+    }
+
+    async function saveDealEdits() {
+      const dealIndex = activeDealIndex;
+      const form = document.getElementById('dealEditForm');
+      const edits = {};
+      try {
+        form.querySelectorAll('[data-review-field][data-dirty="true"]').forEach(input => {
+          const field = input.dataset.reviewField;
+          if (field === 'price' || field === 'coupon_rate') {
+            edits[field] = parseNumericEdit(input.value);
+          } else if (field === 'owner_side') {
+            edits[field] = input.value || null;
+          } else {
+            edits[field] = input.value === '' ? null : input.value;
+          }
+        });
+        const response = await fetch(`/deals/${currentUploadId}/${dealIndex}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(edits),
+        });
+        if (!response.ok) throw new Error(await apiErrorMessage(response));
+        const savedDeal = await response.json();
+        const savedPosition = currentExtractions.findIndex(
+          item => Number(item.deal_index) === Number(savedDeal.deal_index)
+        );
+        if (savedPosition >= 0) {
+          currentExtractions[savedPosition] = savedDeal;
+        } else {
+          currentExtractions.push(savedDeal);
+        }
+        currentReviewStates[dealIndex] = 'reviewed';
+        renderReviewRows();
+        openReviewPanel(Number(savedDeal.deal_index));
+        const warningText = Array.isArray(savedDeal.warnings) && savedDeal.warnings.length
+          ? `Saved with warnings: ${savedDeal.warnings.join(', ')}`
+          : '';
+        showReviewError(warningText);
+      } catch (error) {
+        showReviewError(error.message);
+      }
+    }
+
+    async function updateDealReviewState(dealIndex, state) {
+      try {
+        await requestReviewState(dealIndex, state);
+        if (state === 'not_reviewed') {
+          delete currentReviewStates[dealIndex];
+        } else {
+          currentReviewStates[dealIndex] = state;
+        }
+        renderReviewRows();
+        showReviewError('');
+      } catch (error) {
+        showReviewError(error.message);
+      }
+    }
+
+    // Modal Database Viewer
+    async function openDbViewer() {
+      document
+        .getElementById('dbModal')
+        .classList.add('active');
+
+      await loadDbData();
+    }
+
+    function closeDbViewer() {
+      document
+        .getElementById('dbModal')
+        .classList.remove('active');
+    }
+
+    async function loadDbData() {
+
+      const container =
+        document.getElementById('modalTableBody');
+
+      container.innerHTML = `
+        <p style="color: var(--text-tertiary);">
+          Loading records...
+        </p>
+      `;
+
+      try {
+
+        const res = await fetch("/data");
+
+        if (!res.ok) {
+          throw new Error(await apiErrorMessage(res));
+        }
+
+        databaseCache = await res.json();
+
+        document.getElementById('countTx').textContent =
+          databaseCache.counts.transactions;
+
+        document.getElementById('countBonds').textContent =
+          databaseCache.counts.bonds;
+
+        document.getElementById('countMsgs').textContent =
+          databaseCache.counts.messages;
+
+        renderTab();
+
+      } catch (err) {
+
+        container.innerHTML = `
+          <p style="color: var(--danger);">
+            Failed to load database:
+            ${escapeHtml(err.message)}
+          </p>
+        `;
+      }
+    }
+
+    function switchTab(tab) {
+
+      activeTab = tab;
+
+      document
+        .querySelectorAll('.nav-tab')
+        .forEach(t => t.classList.remove('active'));
+
+      if (tab === 'transactions') {
+        document
+          .getElementById('tabTransactions')
+          .classList.add('active');
+      }
+
+      if (tab === 'bonds') {
+        document
+          .getElementById('tabBonds')
+          .classList.add('active');
+      }
+
+      if (tab === 'messages') {
+        document
+          .getElementById('tabMessages')
+          .classList.add('active');
+      }
+
+      renderTab();
+    }
+
+    function renderTab() {
+
+      if (!databaseCache) return;
+
+      const container =
+        document.getElementById('modalTableBody');
+
+      if (activeTab === 'transactions') {
+
+        const rows =
+          databaseCache.transactions || [];
+
+        if (rows.length === 0) {
+
+          container.innerHTML = `
+            <p style="color: var(--text-tertiary);">
+              No transaction records found in database.
+            </p>
+          `;
+
+          return;
+        }
+
+        const chatNames = new Map();
+        (databaseCache.messages || []).forEach(message => {
+          if (message.chat_key && message.chat_name && !chatNames.has(message.chat_key)) {
+            chatNames.set(message.chat_key, message.chat_name);
+          }
+        });
+
+        let tbody = rows.map(r => `
+          <tr>
+
+            <td class="mono-cell">
+              ${r.transaction_id.substring(0, 8)}...
+            </td>
+
+            <td>
+              ${escapeHtml(chatNames.get(r.chat_key) || r.chat_key || '—')}
+            </td>
+
+            <td>
+              <strong>
+                ${escapeHtml(
+                  r.bond_identity ||
+                  (r.bond_id ? r.bond_id.substring(0, 8) : 'Unresolved bond')
+                )}
+              </strong>
+            </td>
+
+            <td>
+              ${escapeHtml(r.buyer || '—')}
+            </td>
+
+            <td>
+              ${escapeHtml(r.seller || '—')}
+            </td>
+
+            <td class="mono-cell">
+              ${
+                escapeHtml(r.quantity_text || (
+                  r.quantity !== null && r.quantity !== undefined
+                    ? `${r.quantity} ${r.quantity_unit || ''}`.trim()
+                    : '—'
+                ))
+              }
+            </td>
+
+            <td class="mono-cell">
+              ${escapeHtml(formatAmount(r.amount_inr))}
+            </td>
+
+            <td class="mono-cell">
+              ${
+                r.final_price !== null &&
+                r.final_price !== undefined
+                  ? r.final_price
+                  : '—'
+              }
+            </td>
+
+            <td class="mono-cell">
+              ${escapeHtml(r.ytm_display || '—')}
+            </td>
+
+            <td>
+              ${escapeHtml(r.settlement_text || r.settlement_date || '—')}
+            </td>
+
+            <td>
+              ${escapeHtml(r.settlement_date || '—')}
+            </td>
+
+            <td>
+              <span class="badge ${statusBadgeClass(r.status)}">
+                ${escapeHtml(r.status ?? '—')}
+              </span>
+              ${r.needs_review ? '<span class="badge badge-review">Needs review</span>' : ''}
+            </td>
+
+            <td>
+              ${escapeHtml(r.identification_status || '—')}
+            </td>
+
+            <td>
+              ${
+                r.needs_review === null || r.needs_review === undefined
+                  ? '—'
+                  : r.needs_review
+                    ? 'Yes'
+                    : 'No'
+              }
+            </td>
+
+            <td class="mono-cell">
+              ${
+                r.confidence === null || r.confidence === undefined
+                  ? '—'
+                  : `${Math.round(r.confidence * 100)}%`
+              }
+            </td>
+
+            <td
+              class="detail-cell"
+              title="${escapeHtml(formatList(r.missing_fields_json))}"
+            >
+              ${escapeHtml(formatList(r.missing_fields_json))}
+            </td>
+
+            <td
+              class="detail-cell"
+              title="${escapeHtml(formatEvidence(r.evidence_json))}"
+            >
+              ${escapeHtml(formatEvidence(r.evidence_json))}
+            </td>
+
+            <td class="mono-cell">
+              ${
+                r.created_at
+                  ? r.created_at
+                      .substring(0, 19)
+                      .replace('T', ' ')
+                  : '—'
+              }
+            </td>
+
+          </tr>
+        `).join('');
+
+        container.innerHTML = `
+          <div
+            class="table-wrapper"
+            style="max-height: 52vh;"
+          >
+
+            <table class="data-table">
+
+              <thead>
+                <tr>
+                  <th>Tx ID</th>
+                  <th>Chat</th>
+                  <th>Bond</th>
+                  <th>Buyer</th>
+                  <th>Seller</th>
+                  <th>Quantity as said</th>
+                  <th>Amount (INR)</th>
+                  <th>Price (clean)</th>
+                  <th>YTM</th>
+                  <th>Settlement</th>
+                  <th>Settlement date</th>
+                  <th>Status</th>
+                  <th>Bond identification</th>
+                  <th>Needs review</th>
+                  <th>Confidence</th>
+                  <th>Missing fields</th>
+                  <th>Evidence lines</th>
+                  <th>Created</th>
+                </tr>
+              </thead>
+
+              <tbody>
+                ${tbody}
+              </tbody>
+
+            </table>
+
+          </div>
+        `;
+
+      } else if (activeTab === 'bonds') {
+
+        const rows =
+          databaseCache.bonds || [];
+
+        if (rows.length === 0) {
+
+          container.innerHTML = `
+            <p style="color: var(--text-tertiary);">
+              No bond records found in database.
+            </p>
+          `;
+
+          return;
+        }
+
+        let tbody = rows.map(r => `
+          <tr>
+
+            <td class="mono-cell">
+              ${r.bond_id.substring(0, 8)}...
+            </td>
+
+            <td>
+              <strong>
+                ${escapeHtml(r.bond_identity)}
+              </strong>
+            </td>
+
+            <td class="mono-cell">
+              ${escapeHtml(r.isin || '—')}
+            </td>
+
+            <td>
+              ${escapeHtml(r.identity_type)}
+            </td>
+
+            <td>
+              ${escapeHtml(r.issuer_name || '—')}
+            </td>
+
+            <td>
+              ${escapeHtml(r.credit_rating || '—')}
+            </td>
+
+            <td class="mono-cell">
+              ${
+                r.coupon_rate
+                  ? r.coupon_rate + '%'
+                  : '—'
+              }
+            </td>
+
+            <td class="mono-cell">
+              ${escapeHtml(r.maturity_date || '—')}
+            </td>
+
+          </tr>
+        `).join('');
+
+        container.innerHTML = `
+          <div
+            class="table-wrapper"
+            style="max-height: 52vh;"
+          >
+
+            <table class="data-table">
+
+              <thead>
+                <tr>
+                  <th>Bond ID</th>
+                  <th>Bond Identity</th>
+                  <th>ISIN</th>
+                  <th>Type</th>
+                  <th>Issuer</th>
+                  <th>Rating</th>
+                  <th>Coupon</th>
+                  <th>Maturity</th>
+                </tr>
+              </thead>
+
+              <tbody>
+                ${tbody}
+              </tbody>
+
+            </table>
+
+          </div>
+        `;
+
+      } else if (activeTab === 'messages') {
+
+        const rows =
+          databaseCache.messages || [];
+
+        if (rows.length === 0) {
+
+          container.innerHTML = `
+            <p style="color: var(--text-tertiary);">
+              No message records found in database.
+            </p>
+          `;
+
+          return;
+        }
+
+        let tbody = rows.map(r => `
+          <tr>
+
+            <td class="mono-cell">
+              ${
+                r.timestamp
+                  ? r.timestamp
+                      .replace('T', ' ')
+                      .substring(0, 19)
+                  : '—'
+              }
+            </td>
+
+            <td>
+              <span class="sender-tag">
+                ${escapeHtml(r.sender)}
+              </span>
+            </td>
+
+            <td title="${escapeHtml(r.message_text || '')}">
+              ${escapeHtml(r.message_text)}
+            </td>
+
+            <td class="mono-cell">
+              ${
+                Array.isArray(r.transaction_ids) && r.transaction_ids.length
+                  ? r.transaction_ids
+                      .map(transactionId => escapeHtml(`${transactionId.substring(0, 8)}...`))
+                      .join(', ')
+                  : '—'
+              }
+            </td>
+
+          </tr>
+        `).join('');
+
+        container.innerHTML = `
+          <div
+            class="table-wrapper"
+            style="max-height: 52vh;"
+          >
+
+            <table class="data-table">
+
+              <thead>
+                <tr>
+                  <th>Timestamp</th>
+                  <th>Sender</th>
+                  <th>Message Text</th>
+                  <th>Linked Tx ID</th>
+                </tr>
+              </thead>
+
+              <tbody>
+                ${tbody}
+              </tbody>
+
+            </table>
+
+          </div>
+        `;
+      }
+    }
+
+    function statusBadgeClass(status) {
+      const classes = {
+        CONCLUDED: 'badge-concluded',
+        REJECTED: 'badge-rejected',
+        PENDING: 'badge-pending'
+      };
+      return classes[status] || 'badge-incomplete';
+    }
+
+    function formatAmount(value) {
+      if (value === null || value === undefined || value === '') return '—';
+      if (typeof value === 'string') {
+        const parsed = parseJsonField(value);
+        if (parsed !== value) return formatAmount(parsed);
+      }
+      if (typeof value === 'object') {
+        const min = value.min === null || value.min === undefined
+          ? '—'
+          : formatCurrency(value.min);
+        const max = value.max === null || value.max === undefined
+          ? '—'
+          : formatCurrency(value.max);
+        return `${min} – ${max}`;
+      }
+      if (typeof value === 'number') return formatCurrency(value);
+      return String(value);
+    }
+
+    function formatCurrency(value) {
+      const number = Number(value);
+      return Number.isFinite(number)
+        ? `₹${number.toLocaleString('en-IN', { maximumFractionDigits: 2 })}`
+        : String(value);
+    }
+
+    function parseJsonField(value) {
+      if (typeof value !== 'string') return value;
+      try {
+        return JSON.parse(value);
+      } catch (error) {
+        return value;
+      }
+    }
+
+    function formatList(value) {
+      const parsed = parseJsonField(value);
+      return Array.isArray(parsed)
+        ? parsed.join(', ')
+        : (parsed === null || parsed === undefined || parsed === '' ? '—' : String(parsed));
+    }
+
+    function formatEvidence(value) {
+      const parsed = parseJsonField(value);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return parsed === null || parsed === undefined || parsed === '' ? '' : String(parsed);
+      }
+      return Object.entries(parsed)
+        .map(([field, lines]) => {
+          const refs = Array.isArray(lines) ? lines.join(', ') : String(lines || '');
+          return refs ? `${field}: ${refs}` : '';
+        })
+        .filter(Boolean)
+        .join('; ');
+    }
+
+    function renderEvidence(value) {
+      return escapeHtml(formatEvidence(value));
+    }
+
+    function escapeHtml(str) {
+      if (str === null || str === undefined) return '';
+      return String(str)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+  </script>
+
+</body>
+</html>

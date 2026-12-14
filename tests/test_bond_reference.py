@@ -7,8 +7,8 @@ from datetime import date, datetime
 from pathlib import Path
 from unittest.mock import patch
 
-import bond_reference
-import db
+from bond_trade_extractor import bond_reference
+from bond_trade_extractor import db
 
 
 FIELDS = (

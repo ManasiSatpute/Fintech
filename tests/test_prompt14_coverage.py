@@ -3,9 +3,9 @@ import json
 from datetime import datetime
 from unittest.mock import patch
 
-import app
-import normalize
-import pipeline
+from bond_trade_extractor import app
+from bond_trade_extractor import normalize
+from bond_trade_extractor import pipeline
 from scripts.smoke_run import run_smoke
 
 
@@ -239,7 +239,7 @@ def test_normalizers_cover_quantities_settlement_and_absent_settlement():
         "", datetime(2026, 7, 8)
     )["settlement_date"] is None
     absent_settlement = pipeline.validate_extraction(
-        {"status": "INITIATED"},
+        {"status": "PENDING"},
         "Chat: Synthetic\nType: PRIVATE\nDate: 2026-07-08\n"
         "#1 [10:00:00] Sender: trade inquiry",
     )
@@ -309,7 +309,7 @@ def test_mocked_multibond_extraction_persists_each_deal_message_link(tmp_path):
                 "isin_text": "US0378331005",
                 "quantity_text": "5 Cr",
                 "ytm": "8.25",
-                "status": "INITIATED",
+                "status": "PENDING",
                 "evidence": {
                     "bond_identity_text": ["#1"],
                     "isin_text": ["#1"],
@@ -323,7 +323,7 @@ def test_mocked_multibond_extraction_persists_each_deal_message_link(tmp_path):
                 "isin_text": "INE002A01018",
                 "quantity_text": "8 Cr",
                 "ytm": "8.50",
-                "status": "INITIATED",
+                "status": "PENDING",
                 "evidence": {
                     "bond_identity_text": ["#1"],
                     "isin_text": ["#1"],
@@ -343,9 +343,29 @@ def test_mocked_multibond_extraction_persists_each_deal_message_link(tmp_path):
         "extractions": [],
     })
     database_path = tmp_path / "synthetic.sqlite"
+    context = {
+        "context_id": "synthetic-multibond-context",
+        "chat_key": "CHAT:" + upload_id,
+        "chat_name": "Synthetic",
+        "chat_type": "GROUP",
+        "message_ids": [message["message_id"] for message in messages],
+        "start": "2026-07-13T10:00:00",
+        "group_name": "Synthetic",
+        "messages": messages,
+        "message_indices": list(range(len(messages))),
+        "snippet_text": "#1 [10:00:00] Synthetic: US0378331005 5 Cr at 8.25%; INE002A01018 8 Cr at 8.50%",
+        "privacy_map": {},
+        "message_number_map": {"#1": messages[0]["message_id"]} if messages else {},
+    }
     try:
         with (
             patch.object(app.config, "MAX_CONTEXTS", None),
+            patch.object(app.config, "USE_DEAL_STACKS", False),
+            patch.object(
+                app.pipeline,
+                "group_into_trade_contexts",
+                return_value=([context], []),
+            ),
             patch.object(
                 app.pipeline,
                 "call_llm_extraction",
@@ -355,7 +375,11 @@ def test_mocked_multibond_extraction_persists_each_deal_message_link(tmp_path):
                 ),
             ),
             patch.object(app.pipeline, "get_model_context_length", return_value=100),
-            patch.object(app.db, "DB_PATH", str(database_path)),
+            patch.object(
+                app.config,
+                "DATABASE_URL",
+                "sqlite:///" + database_path.as_posix(),
+            ),
         ):
             async def extract_result():
                 await app.extract_trades(upload_id)
@@ -363,7 +387,7 @@ def test_mocked_multibond_extraction_persists_each_deal_message_link(tmp_path):
                 return app.UPLOAD_SESSIONS[upload_id]["extraction_job"]["result"]
 
             report = asyncio.run(extract_result())
-            assert report["deals_by_status"] == {"INITIATED": 2}
+            assert report["deals_by_status"] == {"PENDING": 2}
             for deal in report["extractions"]:
                 asyncio.run(app.set_deal_review_state(
                     upload_id,
@@ -379,7 +403,12 @@ def test_mocked_multibond_extraction_persists_each_deal_message_link(tmp_path):
                 ),
             ))["transactions_stored"] == 2
 
-        stored = app.db.fetch_database_data(str(database_path))
+        with patch.object(
+            app.config,
+            "DATABASE_URL",
+            "sqlite:///" + database_path.as_posix(),
+        ):
+            stored = app.storage.fetch_database_data()
         assert len(stored["transactions"]) == 2
         assert all(
             transaction["message_ids"] == [messages[0]["message_id"]]
@@ -403,7 +432,7 @@ def test_smoke_runner_returns_aggregate_extract_report_without_chat_text(
     model_result = {
         "deals": [{
             "isin_text": "ZZ0000000000",
-            "status": "INITIATED",
+            "status": "PENDING",
             "evidence": {
                 "isin_text": ["#1"],
                 "status": ["#1"],
@@ -414,6 +443,7 @@ def test_smoke_runner_returns_aggregate_extract_report_without_chat_text(
 
     with (
         patch.object(app.config, "MAX_CONTEXTS", None),
+        patch.object(app.config, "USE_DEAL_STACKS", False),
         patch.object(
             app.pipeline,
             "call_llm_extraction",
@@ -429,7 +459,7 @@ def test_smoke_runner_returns_aggregate_extract_report_without_chat_text(
     assert report["messages_parsed"] == 1
     assert report["contexts_detected"] == 1
     assert report["processed"] == 1
-    assert report["deals_by_status"] == {"INITIATED": 1}
+    assert report["deals_by_status"] == {"PENDING": 1}
     assert report["token_usage"]["total_tokens"] == 2
     assert report["warnings_by_type"]["partial_isin"] == 1
     assert "extractions" not in report

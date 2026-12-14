@@ -5,9 +5,9 @@ from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
-import app
-import db
-from bond_reference import BondReferenceIndex
+from bond_trade_extractor import app
+from bond_trade_extractor import db
+from bond_trade_extractor.bond_reference import BondReferenceIndex
 
 
 class ApplicationBondIdentificationTests(unittest.IsolatedAsyncioTestCase):
@@ -83,11 +83,15 @@ class ApplicationBondIdentificationTests(unittest.IsolatedAsyncioTestCase):
             "issuer_text": None,
             "coupon_rate": None,
             "price": None,
-            "status": "INITIATED",
+            "status": "PENDING",
             "evidence": {"bond_identity_text": ["#1"]},
         }
         with (
-            patch.object(app.db, "DB_PATH", self.db_path),
+            patch.object(
+                app.config,
+                "DATABASE_URL",
+                "sqlite:///" + Path(self.db_path).as_posix(),
+            ),
             patch.object(app.config, "MAX_CONTEXTS", None),
             patch.object(
                 app.pipeline,
@@ -152,7 +156,7 @@ class ApplicationBondIdentificationTests(unittest.IsolatedAsyncioTestCase):
         conn = db.get_db_connection(self.db_path)
         try:
             transaction = conn.execute(
-                "SELECT identification_status, bond_id, final_price "
+                "SELECT identification_status, bond_id, price "
                 "FROM transactions"
             ).fetchone()
             audit_count = conn.execute(
@@ -164,7 +168,7 @@ class ApplicationBondIdentificationTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(transaction["identification_status"], "primary_isin_match")
         self.assertIsNotNone(transaction["bond_id"])
-        self.assertIsNone(transaction["final_price"])
+        self.assertIsNone(transaction["price"])
         self.assertEqual(audit_count, 1)
         self.assertEqual(bond_count, 1)
 

@@ -1,6 +1,6 @@
 import unittest
 
-from isin_utils import (
+from bond_trade_extractor.isin_utils import (
     IsinStatus,
     LinkedMessageEvidence,
     extract_isin_from_message,

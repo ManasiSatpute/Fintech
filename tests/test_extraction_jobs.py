@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-import app
+from bond_trade_extractor import app
 
 
 def context(context_id, start):
@@ -78,7 +78,7 @@ class ExtractionJobTests(unittest.TestCase):
                     raise RuntimeError("synthetic context failure")
                 return (
                     {
-                        "deals": [{"status": "INITIATED"}],
+                        "deals": [{"status": "PENDING"}],
                         "prompt_version": "synthetic",
                     },
                     {
@@ -99,6 +99,7 @@ class ExtractionJobTests(unittest.TestCase):
                 [context("skipped", "2026-01-04")],
             ),
             patch.object(app.config, "MAX_CONTEXTS", None),
+            patch.object(app.config, "USE_DEAL_STACKS", False),
             patch.object(app.config, "LLM_CONCURRENCY", 3),
             patch.object(
                 app.pipeline,
@@ -167,6 +168,7 @@ class ExtractionJobTests(unittest.TestCase):
                 "token_usage",
                 "llm_usage",
                 "context_window",
+                "unassigned_messages",
             },
         )
         self.assertEqual(
@@ -200,7 +202,7 @@ class ExtractionJobTests(unittest.TestCase):
             release_call.wait(timeout=5)
             return (
                 {
-                    "deals": [{"status": "INITIATED"}],
+                    "deals": [{"status": "PENDING"}],
                     "prompt_version": "synthetic",
                 },
                 {
@@ -213,6 +215,7 @@ class ExtractionJobTests(unittest.TestCase):
         with (
             self.add_session(upload_id, contexts),
             patch.object(app.config, "MAX_CONTEXTS", None),
+            patch.object(app.config, "USE_DEAL_STACKS", False),
             patch.object(app.config, "LLM_CONCURRENCY", 1),
             patch.object(
                 app.pipeline,

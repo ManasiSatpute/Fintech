@@ -10,10 +10,10 @@ from unittest.mock import Mock, patch
 
 from fastapi.testclient import TestClient
 
-import app
-import config
-import llm_client
-import pipeline
+from bond_trade_extractor import app
+from bond_trade_extractor import config
+from bond_trade_extractor import llm_client
+from bond_trade_extractor import pipeline
 from scripts.audit_redaction import audit_snippet
 
 
@@ -257,7 +257,7 @@ class HostedSafeguardTests(unittest.TestCase):
                 self.assertNotIn(text, log_output)
 
     def test_page_contains_provider_banner_and_session_confirmation(self):
-        page = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
+        page = (ROOT / "src" / "bond_trade_extractor" / "static" / "index.html").read_text(encoding="utf-8")
         self.assertIn('id="providerNotice"', page)
         self.assertIn("Chat text is sent to ${policy.provider_host}.", page)
         self.assertIn("window.confirm(", page)
