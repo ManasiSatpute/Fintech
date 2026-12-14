@@ -3,9 +3,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from bond_identification import identify_extracted_deal
-from bond_matching import BondMatchStatus
-from bond_reference import BondReferenceIndex
+from bond_trade_extractor.bond_identification import identify_extracted_deal
+from bond_trade_extractor.bond_matching import BondMatchStatus
+from bond_trade_extractor.bond_reference import BondReferenceIndex
 
 
 REFERENCE_COLUMNS = (

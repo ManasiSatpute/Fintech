@@ -1,19 +1,21 @@
+import json
 import re
 import sqlite3
 import tempfile
 import unittest
 from datetime import date
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
-import db
-from bond_matching import (
+from bond_trade_extractor import db
+from bond_trade_extractor.bond_matching import (
     BondFieldEvidence,
     BondMatchResult,
     BondMatchStatus,
 )
-from bond_reference import BondReferenceRecord
-from isin_utils import IsinStatus, extract_isin_from_message
+from bond_trade_extractor.bond_reference import BondReferenceRecord
+from bond_trade_extractor.isin_utils import IsinStatus, extract_isin_from_message
 
 
 class IdentificationPersistenceTests(unittest.TestCase):
@@ -151,6 +153,36 @@ class IdentificationPersistenceTests(unittest.TestCase):
         self.assertEqual(audit["raw_issuer_text"], "Synthetic Issuer")
         self.assertIn("Synthetic Issuer", audit["evidence_json"])
 
+    def test_reviewer_selected_isin_is_persisted_with_selection_audit(self):
+        result = replace(
+            self._result(
+                BondMatchStatus.PRIMARY_ISIN_MATCH,
+                self._reference(),
+            ),
+            matching_method="reviewer_selected_isin",
+            reviewer_selected_isin=True,
+            isin_source_evidence=(),
+        )
+
+        outcome = db.persist_identification_result(
+            self.db_path,
+            "synthetic-transaction",
+            result,
+        )
+
+        self.assertTrue(outcome["bond_linked"])
+        conn = db.get_db_connection(self.db_path)
+        try:
+            audit = conn.execute(
+                "SELECT evidence_json, matching_method FROM identification_audit"
+            ).fetchone()
+        finally:
+            conn.close()
+        self.assertEqual(audit["matching_method"], "reviewer_selected_isin")
+        self.assertTrue(
+            json.loads(audit["evidence_json"])["reviewer_selected_isin"]
+        )
+
     def test_secondary_match_is_persisted(self):
         result = self._result(
             BondMatchStatus.SECONDARY_ISSUER_MATCH,
@@ -216,7 +248,7 @@ class IdentificationPersistenceTests(unittest.TestCase):
         )
 
         with mock.patch(
-            "db._insert_identification_audit",
+            "bond_trade_extractor.db._insert_identification_audit",
             side_effect=sqlite3.OperationalError("synthetic audit failure"),
         ):
             with self.assertRaisesRegex(
@@ -253,7 +285,7 @@ class IdentificationPersistenceTests(unittest.TestCase):
                 "context_id": f"synthetic-context-{index}",
                 "message_ids": ["synthetic-upload-message"],
                 "message_indices": [0],
-                "status": "INITIATED",
+                "status": "PENDING",
             }
             for index in range(2)
         ]
@@ -272,7 +304,7 @@ class IdentificationPersistenceTests(unittest.TestCase):
             return original_insert(conn, audit_values)
 
         with mock.patch(
-            "db._insert_identification_audit",
+            "bond_trade_extractor.db._insert_identification_audit",
             side_effect=fail_second_audit,
         ):
             with self.assertRaisesRegex(
@@ -328,7 +360,7 @@ class IdentificationPersistenceTests(unittest.TestCase):
             "context_id": "synthetic-retry-context",
             "message_ids": ["synthetic-retry-message"],
             "message_indices": [0],
-            "status": "INITIATED",
+            "status": "PENDING",
             "price": 99.0,
         }
         original_result = self._result(
@@ -348,7 +380,7 @@ class IdentificationPersistenceTests(unittest.TestCase):
         conn = db.get_db_connection(self.db_path)
         try:
             original = conn.execute(
-                "SELECT bond_id, final_price FROM transactions "
+                "SELECT bond_id, price FROM transactions "
                 "WHERE transaction_id = ?",
                 (transaction_id,),
             ).fetchone()
@@ -381,7 +413,7 @@ class IdentificationPersistenceTests(unittest.TestCase):
         conn = db.get_db_connection(self.db_path)
         try:
             stored = conn.execute(
-                "SELECT bond_id, final_price FROM transactions "
+                "SELECT bond_id, price FROM transactions "
                 "WHERE transaction_id = ?",
                 (transaction_id,),
             ).fetchone()
@@ -394,7 +426,7 @@ class IdentificationPersistenceTests(unittest.TestCase):
             conn.close()
 
         self.assertEqual(stored["bond_id"], original["bond_id"])
-        self.assertEqual(stored["final_price"], 99.0)
+        self.assertEqual(stored["price"], 99.0)
         self.assertEqual(audit_count, 1)
 
         with self.assertRaisesRegex(ValueError, "different result requires"):
@@ -412,7 +444,7 @@ class IdentificationPersistenceTests(unittest.TestCase):
         conn = db.get_db_connection(self.db_path)
         try:
             after_conflict = conn.execute(
-                "SELECT bond_id, final_price FROM transactions "
+                "SELECT bond_id, price FROM transactions "
                 "WHERE transaction_id = ?",
                 (transaction_id,),
             ).fetchone()
@@ -426,7 +458,7 @@ class IdentificationPersistenceTests(unittest.TestCase):
             conn.close()
 
         self.assertEqual(after_conflict["bond_id"], original["bond_id"])
-        self.assertEqual(after_conflict["final_price"], 99.0)
+        self.assertEqual(after_conflict["price"], 99.0)
         self.assertEqual(bond_count, 1)
         self.assertEqual(audit_count, 1)
 
@@ -501,7 +533,7 @@ class IdentificationPersistenceTests(unittest.TestCase):
                     "chat_key": "synthetic-chat",
                     "message_ids": ["synthetic-message"],
                     "context_id": "synthetic-context",
-                    "status": "INITIATED",
+                    "status": "PENDING",
                 }
             ],
         )
@@ -674,7 +706,7 @@ class NullableBondMigrationTests(unittest.TestCase):
         self.assertEqual(transaction["bond_id"], "synthetic-bond")
         self.assertEqual(audit["audit_id"], "synthetic-audit")
         self.assertEqual(audit["identification_status"], "synthetic-status")
-        self.assertEqual(version, 5)
+        self.assertEqual(version, 6)
         self.assertEqual(foreign_key_violations, [])
         self.assertIn(
             "idx_transactions_source_context_deal",

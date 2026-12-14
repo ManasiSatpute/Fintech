@@ -13,8 +13,8 @@ Verifies:
 """
 
 import unittest
-from deal_stack_manager import DealStackManager
-from deal_stack_models import AssignmentDecision, StackStatus
+from bond_trade_extractor.deal_stack_manager import DealStackManager
+from bond_trade_extractor.deal_stack_models import AssignmentDecision, StackStatus
 
 
 class Milestone2AccumulationTests(unittest.TestCase):
@@ -115,7 +115,7 @@ class Milestone2AccumulationTests(unittest.TestCase):
             "message_id": "m1",
             "chat_key": chat_key,
             "sender": "Desk 1",
-            "message_text": "Selling 10Cr INE134E08KO9 7.18 SDL 2028 @ 7.25",
+            "message_text": "Selling 10Cr US0378331005 7.18 SDL 2028 @ 7.25",
             "timestamp": "2026-11-13T10:00:00",
         })
 
@@ -130,7 +130,7 @@ class Milestone2AccumulationTests(unittest.TestCase):
 
         stack = self.manager.get_active_stacks(chat_key)[0]
         # ISIN, maturity, and coupon must not be cleared or overwritten
-        self.assertEqual(stack.terms.isin, "INE134E08KO9")
+        self.assertEqual(stack.terms.isin, "US0378331005")
         self.assertEqual(stack.terms.maturity, "2028")
         self.assertEqual(stack.terms.coupon_rate, 7.18)
         self.assertEqual(stack.terms.yield_value, 7.24)

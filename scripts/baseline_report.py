@@ -14,10 +14,11 @@ from typing import Any, Dict, List, Optional, Tuple
 
 
 ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+SOURCE_ROOT = ROOT / "src"
+if str(SOURCE_ROOT) not in sys.path:
+    sys.path.insert(0, str(SOURCE_ROOT))
 
-import privacy
+from bond_trade_extractor import privacy
 
 
 def _module_missing(name: str) -> bool:
@@ -56,11 +57,11 @@ def _load_pipeline() -> Tuple[Any, List[str]]:
         langchain_ollama_stub.ChatOllama = MissingChatOllama
         sys.modules["langchain_ollama"] = langchain_ollama_stub
 
-    return importlib.import_module("pipeline"), missing_modules
+    return importlib.import_module("bond_trade_extractor.pipeline"), missing_modules
 
 
 pipeline, MISSING_LLM_MODULES = _load_pipeline()
-import config
+from bond_trade_extractor import config
 
 
 def _count_values(values: List[Any]) -> List[Dict[str, Any]]:

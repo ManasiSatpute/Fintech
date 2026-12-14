@@ -10,10 +10,10 @@ from unittest.mock import Mock, patch
 
 from fastapi.testclient import TestClient
 
-import app
-import config
-import llm_client
-import pipeline
+from bond_trade_extractor import app
+from bond_trade_extractor import config
+from bond_trade_extractor import llm_client
+from bond_trade_extractor import pipeline
 
 
 def usage():
@@ -109,6 +109,7 @@ class LLMClientTests(unittest.TestCase):
                 llm_client.validate_provider_config()
 
     def test_provider_specific_api_key_fallback(self):
+        original_database_url = config.DATABASE_URL
         try:
             with patch.dict(
                 os.environ,
@@ -122,6 +123,7 @@ class LLMClientTests(unittest.TestCase):
                 self.assertEqual(config.LLM_API_KEY, "synthetic-gemini-key")
         finally:
             importlib.reload(config)
+            config.DATABASE_URL = original_database_url
 
     def test_dotenv_does_not_override_shell_environment(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -336,7 +338,7 @@ class PipelineProviderTests(unittest.TestCase):
         rate_limited.response = SimpleNamespace(headers={"Retry-After": "2"})
         with (
             patch.object(config, "LLM_MAX_RATE_LIMIT_RETRIES", 3),
-            patch("pipeline.time.sleep") as sleep,
+            patch("bond_trade_extractor.pipeline.time.sleep") as sleep,
         ):
             result, tokens, fake_client = self.invoke_with_responses([
                 rate_limited,
@@ -425,7 +427,10 @@ class PipelineProviderTests(unittest.TestCase):
         secret = "synthetic-private-api-key"
         provider_error = self._http_error(402)
         provider_error.args = (secret,)
-        with self.assertLogs("pipeline", level=logging.INFO) as captured:
+        with self.assertLogs(
+            "bond_trade_extractor.pipeline",
+            level=logging.INFO,
+        ) as captured:
             result, _, _ = self.invoke_with_responses(
                 [provider_error],
                 provider="groq",

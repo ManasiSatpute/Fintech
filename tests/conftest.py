@@ -3,7 +3,22 @@ import sqlite3
 import tempfile
 from pathlib import Path
 
-import db
+for _environment_name in tuple(os.environ):
+    if (
+        _environment_name.startswith(("LLM_", "GROQ_", "MOCK_"))
+        or _environment_name in {
+            "DATABASE_URL",
+            "ALLOW_HOSTED_LLM",
+            "OPENAI_API_KEY",
+            "GEMINI_API_KEY",
+        }
+    ):
+        os.environ.pop(_environment_name, None)
+
+os.environ["BOND_TRADE_EXTRACTOR_TESTING"] = "1"
+
+from bond_trade_extractor import db
+from bond_trade_extractor import config
 
 
 _TEMP_DATABASE_DIRECTORY = tempfile.TemporaryDirectory(
@@ -17,6 +32,9 @@ _ORIGINAL_CONNECT = sqlite3.connect
 _SQLITE_CONNECTIONS = []
 
 db.DB_PATH = _TEMP_DATABASE_PATH
+config.DATABASE_URL = (
+    "sqlite:///" + Path(_TEMP_DATABASE_PATH).as_posix()
+)
 for _function_name in (
     "get_db_connection",
     "init_db",

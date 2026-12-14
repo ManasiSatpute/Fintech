@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "whatsapp-bond-trade-extractor"
+version = "0.1.0"
+description = "FastAPI application for extracting reviewable bond trades from WhatsApp exports."
+requires-python = ">=3.10"
+dependencies = [
+    "fastapi>=0.110",
+    "langchain-ollama>=0.2",
+    "ollama>=0.4",
+    "openai>=1.10",
+    "pydantic>=2.6",
+    "python-dotenv>=1.0",
+    "python-multipart>=0.0.9",
+    "SQLAlchemy>=2.0",
+    "alembic>=1.13",
+    "PyMySQL>=1.1",
+    "cryptography>=41",
+    "uvicorn[standard]>=0.27",
+]
+
+[project.optional-dependencies]
+test = [
+    "httpx>=0.27",
+    "pytest>=8.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+bond_trade_extractor = ["*.csv", "*.json", "static/*", "migrations/**/*.py"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

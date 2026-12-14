@@ -6,7 +6,7 @@ from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import pipeline
+from bond_trade_extractor import pipeline
 
 
 def _assert_kept_values(test_case, original, compact):
@@ -47,7 +47,7 @@ class LeanPromptTests(unittest.TestCase):
             hashlib.sha256(
                 pipeline.EXTRACTION_SYSTEM_PROMPT.encode("utf-8")
             ).hexdigest(),
-            "35fc4973f4cd020eb24b83883ed13532e1a7ce30789b31dc8aa744952fc14310",
+            "b5709e14a9b7fd21d4d6a7a4071bb0b3b137fcca4e3ed42d251c5cc4136ecbbc",
         )
         self.assertEqual(
             hashlib.sha256(

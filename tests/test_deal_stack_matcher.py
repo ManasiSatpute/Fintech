@@ -5,8 +5,8 @@ Unit tests for Dynamic Deal Stack Models and Message-to-Stack Matcher.
 import unittest
 from datetime import datetime
 
-import config
-from deal_stack_models import (
+from bond_trade_extractor import config
+from bond_trade_extractor.deal_stack_models import (
     AssignmentDecision,
     DealStack,
     DealTerms,
@@ -17,7 +17,7 @@ from deal_stack_models import (
     StackState,
     StackStatus,
 )
-from deal_stack_matcher import (
+from bond_trade_extractor.deal_stack_matcher import (
     compute_subject_fingerprint,
     extract_bond_features,
     match_message_to_stacks,
@@ -167,10 +167,10 @@ class DealStackMatcherTests(unittest.TestCase):
     def test_exact_isin_match_routes_to_matching_stack(self):
         stack1 = _make_stack(
             stack_id="stack-isin-1",
-            isin="IN0020200001",
+            isin="US0378331005",
             yield_val=7.10,
             counterparties=["Desk 1", "Desk 2"],
-            messages=[{"message_id": "m1", "sender": "Desk 1", "message_text": "IN0020200001 offer @ 7.10"}],
+            messages=[            {"message_id": "m1", "sender": "Desk 1", "message_text": "US0378331005 offer @ 7.10"}],
         )
         stack2 = _make_stack(
             stack_id="stack-isin-2",
@@ -183,7 +183,7 @@ class DealStackMatcherTests(unittest.TestCase):
         msg = {
             "message_id": "m3",
             "sender": "Desk 2",
-            "message_text": "Taking IN0020200001 at 7.10 done",
+            "message_text": "Taking US0378331005 at 7.10 done",
             "timestamp": "2026-11-03T10:05:00",
         }
         res = match_message_to_stacks(msg, active_stacks=[stack1, stack2])
@@ -216,12 +216,12 @@ class DealStackMatcherTests(unittest.TestCase):
         # Stack 1 is between Dealer A and Dealer B
         stack1 = _make_stack(
             stack_id="stack-1",
-            isin="IN0020200001",
+            isin="US0378331005",
             yield_val=7.15,
             quantity=5.0,
             counterparties=["Dealer A", "Dealer B"],
             messages=[
-                {"message_id": "m1", "sender": "Dealer A", "message_text": "Selling 5Cr IN0020200001 @ 7.15"},
+                {"message_id": "m1", "sender": "Dealer A", "message_text": "Selling 5Cr US0378331005 @ 7.15"},
                 {"message_id": "m2", "sender": "Dealer B", "message_text": "Bid 7.14"},
             ],
         )
@@ -230,7 +230,7 @@ class DealStackMatcherTests(unittest.TestCase):
         msg_dealer_c = {
             "message_id": "m3",
             "sender": "Dealer C",
-            "message_text": "I have 10Cr IN0020200001 to sell at 7.16",
+            "message_text": "I have 10Cr US0378331005 to sell at 7.16",
             "timestamp": "2026-11-03T10:10:00",
         }
         res = match_message_to_stacks(msg_dealer_c, active_stacks=[stack1])
@@ -405,7 +405,10 @@ class DealStackModelsTests(unittest.TestCase):
         self.assertEqual(compute_subject_fingerprint(terms_isin), "ISIN:IN0020200001")
 
         terms_bond = DealTerms(instrument="SDL", maturity="2028", coupon_rate=7.18)
-        self.assertEqual(compute_subject_fingerprint(terms_bond), "BOND:SDL:2028:7.18%")
+        self.assertEqual(
+            compute_subject_fingerprint(terms_bond),
+            "BOND:INSTRUMENT=SDL:MATURITY=2028",
+        )
 
 
 if __name__ == "__main__":

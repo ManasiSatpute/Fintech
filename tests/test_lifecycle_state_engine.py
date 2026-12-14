@@ -3,7 +3,7 @@ Unit tests for the lifecycle state transition engine and event models.
 """
 
 import unittest
-from lifecycle import (
+from bond_trade_extractor.lifecycle import (
     LifecycleEngine,
     LifecycleEvent,
     LifecycleEventType,

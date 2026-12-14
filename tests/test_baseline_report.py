@@ -72,7 +72,14 @@ class BaselineReportTests(unittest.TestCase):
             "ALLOWED_ORIGINS": "http://localhost:9000",
         }
         with patch.dict(os.environ, environment):
-            settings = runpy.run_path(str(SCRIPT_PATH.parents[1] / "config.py"))
+            settings = runpy.run_path(
+                str(
+                    SCRIPT_PATH.parents[1]
+                    / "src"
+                    / "bond_trade_extractor"
+                    / "config.py"
+                )
+            )
 
         self.assertEqual(settings["OWN_SENDER_NAMES"], ["Desk A", "Desk B"])
         self.assertFalse(settings["DAY_FIRST_DEFAULT"])
@@ -91,7 +98,14 @@ class BaselineReportTests(unittest.TestCase):
 
     def test_context_limit_is_unset_by_default(self):
         with patch.dict(os.environ, {}, clear=True):
-            settings = runpy.run_path(str(SCRIPT_PATH.parents[1] / "config.py"))
+            settings = runpy.run_path(
+                str(
+                    SCRIPT_PATH.parents[1]
+                    / "src"
+                    / "bond_trade_extractor"
+                    / "config.py"
+                )
+            )
 
         self.assertIsNone(settings["MAX_CONTEXTS"])
 

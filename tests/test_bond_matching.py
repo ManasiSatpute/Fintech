@@ -3,14 +3,14 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from bond_matching import (
+from bond_trade_extractor.bond_matching import (
     BondFieldEvidence,
     BondMatchRequest,
     BondMatchStatus,
     match_bond,
 )
-from bond_reference import BondReferenceError, BondReferenceIndex
-from isin_utils import (
+from bond_trade_extractor.bond_reference import BondReferenceError, BondReferenceIndex
+from bond_trade_extractor.isin_utils import (
     IsinStatus,
     LinkedMessageEvidence,
     extract_isin_from_message,

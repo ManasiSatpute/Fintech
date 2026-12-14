@@ -11,13 +11,14 @@ from pathlib import Path
 from typing import Any, Dict
 
 ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+SOURCE_ROOT = ROOT / "src"
+if str(SOURCE_ROOT) not in sys.path:
+    sys.path.insert(0, str(SOURCE_ROOT))
 
 
 def run_smoke(input_path: Path) -> Dict[str, Any]:
     """Run the same extraction path as /extract and return a safe summary."""
-    import app
+    from bond_trade_extractor import app
 
     upload_id = str(uuid.uuid4())
     raw_text = input_path.read_text(encoding="utf-8", errors="replace")

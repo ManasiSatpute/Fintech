@@ -1,0 +1,29 @@
+[11/08/26, 10:00:00 AM] Chat: Messages and calls are end-to-end encrypted.
+[11/08/26, 10:00:10 AM] Person 02: Good morning
+[11/08/26, 10:00:15 AM] Person 16: Morning, how are things?
+[11/08/26, 10:00:20 AM] Person 02: All good. Looking for some SDL bonds today
+[11/08/26, 10:00:30 AM] Person 16: Sure, what are you looking for?
+[11/08/26, 10:00:45 AM] Person 02: Need 3Cr of Maharashtra SDL 8.25% 2029
+[11/08/26, 10:00:55 AM] Person 16: I have some available. Can offer at 8.30
+[11/08/26, 10:01:05 AM] Person 02: Can you do 8.28?
+[11/08/26, 10:01:15 AM] Person 16: Market is a bit tight. 8.29 final
+[11/08/26, 10:01:25 AM] Person 02: Okay, done at 8.29
+[11/08/26, 10:01:35 AM] Person 16: Confirming 3Cr Maharashtra SDL 8.25% 2029 at 8.29
+[11/08/26, 10:01:45 AM] Person 02: Yes, buyer is Person 02
+[11/08/26, 10:01:55 AM] Person 16: Seller is Person 16
+[11/08/26, 10:02:05 AM] Person 02: Maturity 15/06/2029, correct?
+[11/08/26, 10:02:15 AM] Person 16: Yes, maturity 15/06/2029
+[11/08/26, 10:02:25 AM] Person 02: Coupon 8.25%, quantity 3Cr, price 8.29
+[11/08/26, 10:02:35 AM] Person 16: Correct. YTM approximately 8.19%
+[11/08/26, 10:02:45 AM] Person 02: Settlement T+1, 12/08/2026
+[11/08/26, 10:02:55 AM] Person 16: Noted, settlement 12/08/2026
+[11/08/26, 10:03:05 AM] Person 02: Credit rating State Government SDL
+[11/08/26, 10:03:15 AM] Person 16: Owner side not set yet
+[11/08/26, 10:03:25 AM] Person 02: Please initiate the deal
+[11/08/26, 10:03:35 AM] Person 16: Deal initiated
+[11/08/26, 10:03:45 AM] Person 02: Is the ISIN available?
+[11/08/26, 10:03:55 AM] Person 16: Not available right now, bond identification pending
+[11/08/26, 10:04:05 AM] Person 02: Okay, please update once identified
+[11/08/26, 10:04:15 AM] Person 16: Sure, will update
+[11/08/26, 10:04:25 AM] Person 02: Thanks
+[11/08/26, 10:04:30 AM] Person 16: Thank you
