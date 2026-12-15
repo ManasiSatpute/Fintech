@@ -650,17 +650,33 @@
     }
 
     function getFlagReasons(deal) {
+      if (Array.isArray(deal.review_reasons)) {
+        return [...new Set(deal.review_reasons.filter(Boolean))];
+      }
       const reasons = [];
-      if (deal.needs_review) reasons.push('Needs review');
+      const addReason = reason => {
+        if (reason && !reasons.includes(reason)) reasons.push(reason);
+      };
       const identificationStatus = deal.identification?.status;
-      if (!['primary_isin_match', 'secondary_issuer_match'].includes(identificationStatus)) {
-        reasons.push('Unidentified bond');
+      if (!deal.isin_text && !['primary_isin_match', 'secondary_issuer_match'].includes(identificationStatus)) {
+        addReason(
+          identificationStatus === 'identified_by_terms'
+            ? 'Missing ISIN (bond identification pending)'
+            : 'Missing ISIN (unidentified bond)'
+        );
+      }
+      const ownerSide = String(deal.owner_side || '').trim().toUpperCase();
+      if (!ownerSide || ownerSide === 'UNKNOWN') {
+        addReason('Missing owner side (unresolved)');
       }
       if (
         (deal.price === null || deal.price === undefined || deal.price === '') &&
         (deal.ytm === null || deal.ytm === undefined || deal.ytm === '')
       ) {
-        reasons.push('Missing price and YTM');
+        addReason('Missing price and YTM');
+      }
+      if (!reasons.length && deal.needs_review) {
+        addReason('Needs review');
       }
       return reasons;
     }
@@ -691,14 +707,22 @@
         const index = Number(deal.deal_index);
         const status = deal.status || 'PENDING';
         const identity = deal.bond_identity_text || deal.issuer_text || 'Bond unspecified';
-        const side = deal.owner_side ||
-          (deal.buyer_text && deal.seller_text
-            ? `${deal.buyer_text} / ${deal.seller_text}`
-            : deal.buyer_text
-              ? `BUY · ${deal.buyer_text}`
-              : deal.seller_text
-                ? `SELL · ${deal.seller_text}`
-                : '—');
+        const ownerSide = String(deal.owner_side || '').trim().toUpperCase();
+        const partiesLabel = deal.buyer_text && deal.seller_text
+          ? `${deal.buyer_text} / ${deal.seller_text}`
+          : deal.buyer_text
+            ? `BUY · ${deal.buyer_text}`
+            : deal.seller_text
+              ? `SELL · ${deal.seller_text}`
+              : '';
+        const side = ownerSide && ownerSide !== 'UNKNOWN'
+          ? (partiesLabel ? `${deal.owner_side} · ${partiesLabel}` : deal.owner_side)
+          : ownerSide === 'UNKNOWN'
+            ? (partiesLabel ? `UNKNOWN · ${partiesLabel}` : 'UNKNOWN')
+            : (partiesLabel || '—');
+        const ytmText = (deal.ytm !== null && deal.ytm !== undefined && deal.ytm !== '')
+          ? `${deal.ytm}%${deal.ytm_is_approximate ? ' (approx)' : ''}`
+          : '—';
         const reasons = getFlagReasons(deal);
         return `
           <tr class="review-row${reasons.length ? ' is-flagged' : ''}"
@@ -706,7 +730,7 @@
               aria-label="Review ${escapeHtml(identity)}">
             <td data-label="Bond/Issuer">${escapeHtml(identity)}</td>
             <td data-label="Price">${escapeHtml(deal.price ?? '—')}</td>
-            <td data-label="YTM">${escapeHtml(deal.ytm ?? '—')}</td>
+            <td data-label="YTM">${escapeHtml(ytmText)}</td>
             <td data-label="Quantity">${escapeHtml(deal.quantity_text || '—')}</td>
             <td data-label="Side">${escapeHtml(side)}</td>
             <td data-label="Status">

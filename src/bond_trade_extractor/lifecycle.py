@@ -404,6 +404,7 @@ class LifecycleEngine:
 _EXPLICIT_CONFIRMATION_PATTERNS = [
     re.compile(r"\b(?:deal\s+done|done\s+deal|trade\s+done|deal\s+confirmed|trade\s+confirmed)\b", re.I),
     re.compile(r"\b(?:booked|confirmed|executed)\b", re.I),
+    re.compile(r"\bconfirming\s+(?:the\s+)?(?:deal|trade|order|\d)", re.I),
     re.compile(r"\b(?:done\s+hai|ho\s+gaya|sauda\s+done|pakka\s+hai|deal\s+pakki)\b", re.I),
     re.compile(r"\b(?:done\s*@|done\s+at)\s*\d", re.I),
     re.compile(r"\b(?:done\s+for)\s*\d", re.I),
@@ -411,9 +412,14 @@ _EXPLICIT_CONFIRMATION_PATTERNS = [
 
 # Vague confirmation words that REQUIRE strong context (never confirm alone)
 _VAGUE_CONFIRMATION_WORDS = {
-    "done", "ok", "okay", "yes", "deal", "ho gaya", "theek hai", "accha", "karo",
+    "done", "ok", "okay", "yes", "ho gaya", "theek hai", "accha", "karo",
     "done hai", "ok done", "confirmed", "sauda done"
 }
+
+_DEAL_INITIATION_RE = re.compile(
+    r"\b(?:please\s+initiate(?:\s+the)?\s+deal|initiate(?:\s+the)?\s+deal|deal\s+initiated)\b",
+    re.I,
+)
 
 _BARE_ACKNOWLEDGEMENT_RE = re.compile(
     r"^\s*(?:done|ok\s*,?\s*done|confirmed|deal|sauda\s+done)\s*[.!]*\s*$",
@@ -570,6 +576,20 @@ def classify_message_lifecycle_event(
                 requires_review=False,
             )
 
+    # Operational deal initiation is workflow progress, not ambiguous confirmation or settlement.
+    if _DEAL_INITIATION_RE.search(cleaned):
+        return LifecycleEvent(
+            event_type=LifecycleEventType.NO_LIFECYCLE_CHANGE,
+            message_id=message_id,
+            chat_id=chat_id,
+            chat_key=chat_key,
+            reply_to_message_id=reply_to_message_id,
+            event_timestamp=timestamp,
+            evidence_text=cleaned,
+            confidence_score=0.90,
+            requires_review=False,
+        )
+
     # Check awaiting confirmation
     for pat in _AWAITING_CONFIRMATION_PATTERNS:
         match = pat.search(cleaned)
@@ -617,10 +637,11 @@ def classify_message_lifecycle_event(
                 )
 
     # Vague acknowledgment ("done", "ok", "yes", "ho gaya", etc.)
-    cleaned_lower = cleaned.lower()
-    is_vague = is_bare_ack or any(
+    cleaned_lower = cleaned.lower().rstrip("!. ")
+    is_vague = is_bare_ack or cleaned_lower == "deal" or any(
         cleaned_lower == vague or cleaned_lower.startswith(f"{vague} ") or cleaned_lower.endswith(f" {vague}")
         for vague in _VAGUE_CONFIRMATION_WORDS
+        if vague != "yes" or len(words) <= 2
     )
     has_question_or_quote_cue = (
         "?" in cleaned

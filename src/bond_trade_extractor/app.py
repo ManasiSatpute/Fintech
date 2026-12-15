@@ -263,18 +263,19 @@ async def upload_file(file: UploadFile = File(...)):
         raise HTTPException(status_code=400, detail="Failed to read uploaded file.")
 
     upload_id = str(uuid.uuid4())
+    source_hash = hashlib.sha256(content_bytes).hexdigest()
     filename = file.filename or "chat_export.txt"
 
     parsed_messages, parse_report = pipeline.parse_raw_chat_content(
         raw_text,
-        chat_id=upload_id,
+        chat_id=source_hash,
         return_report=True,
     )
 
     _store_upload_session(upload_id, {
         "upload_id": upload_id,
         "filename": filename,
-        "source_hash": hashlib.sha256(content_bytes).hexdigest(),
+        "source_hash": source_hash,
         "raw_text": raw_text,
         "parsed_messages": parsed_messages,
         "parse_report": parse_report,
@@ -501,6 +502,14 @@ def _validate_and_identify_deal(
         government_reference_index,
     )
     validated["identification"] = identification_summary(match_result)
+    review_reasons, summary_needs_review = pipeline.compute_deal_review_summary(
+        validated,
+        validated["identification"],
+    )
+    validated["review_reasons"] = review_reasons
+    validated["needs_review"] = bool(
+        validated.get("needs_review") or summary_needs_review
+    )
     return validated, match_result
 
 
@@ -557,6 +566,11 @@ async def _process_extraction_context(
                 "message_number_map": ctx["message_number_map"],
                 "snippet_text": ctx["snippet_text"],
                 "stack_id": ctx.get("stack_id"),
+                "source_context_id": ctx["context_id"],
+                "source_stack_id": ctx.get("stack_id"),
+                "source_timestamp": (
+                    context_datetime.isoformat() if context_datetime is not None else None
+                ),
                 "stack_status_hint": ctx.get("stack_status_hint"),
                 "stack_events": ctx.get("stack_events", []),
             })
@@ -607,6 +621,11 @@ async def _process_extraction_context(
                     if citation in ctx["message_number_map"]
                 ],
                 "stack_id": ctx.get("stack_id"),
+                "source_context_id": ctx["context_id"],
+                "source_stack_id": ctx.get("stack_id"),
+                "source_timestamp": (
+                    context_datetime.isoformat() if context_datetime is not None else None
+                ),
                 "stack_status_hint": ctx.get("stack_status_hint"),
                 "stack_events": ctx.get("stack_events", []),
                 "call_tokens": tokens,
@@ -619,6 +638,12 @@ async def _process_extraction_context(
             })
             identification_results.append(match_result)
             extractions.append(validated_deal)
+
+        if len(extractions) > 1:
+            extractions, identification_results = pipeline.consolidate_deals_with_identifications(
+                extractions,
+                identification_results,
+            )
 
         return {
             "extractions": extractions,
@@ -817,7 +842,49 @@ async def _run_extraction_job(
             "percentage": context_percentage,
             "model_name": pipeline.MODEL_NAME,
         }
+        if len(extractions) > 1:
+            extractions, identification_results = pipeline.consolidate_deals_with_identifications(
+                extractions,
+                identification_results,
+            )
+            for idx, deal in enumerate(extractions):
+                if isinstance(deal, dict) and deal.pop("_consolidated", False):
+                    re_id = pipeline.identify_extracted_bond(
+                        deal,
+                        parsed_messages,
+                        deal.get("message_number_map") or {},
+                        reference_index,
+                        reference_error,
+                        government_reference_index,
+                    )
+                    identification_results[idx] = re_id
+                    deal["identification"] = identification_summary(re_id)
+                    review_reasons, summary_needs_review = pipeline.compute_deal_review_summary(
+                        deal,
+                        deal["identification"],
+                    )
+                    deal["review_reasons"] = review_reasons
+                    deal["needs_review"] = bool(
+                        summary_needs_review
+                        or bool(deal.get("errors"))
+                        or any(
+                            w in (deal.get("warnings") or [])
+                            for w in (
+                                "yield_out_of_expected_range",
+                                "invalid_quantity_text",
+                                "unparsed_maturity_text",
+                                "settlement_needs_review",
+                                "unlinked_cancellation_refusal",
+                                "ambiguous_lifecycle_event",
+                            )
+                        )
+                        or bool(deal.get("missing_fields"))
+                        or bool(deal.get("settlement_needs_review"))
+                    )
+
         for deal_index, deal in enumerate(extractions):
+            if isinstance(deal, dict):
+                deal.pop("_consolidated", None)
             deal["deal_index"] = deal_index
         deals_by_status = dict(sorted(Counter(
             deal.get("status") or "UNKNOWN"
@@ -991,6 +1058,9 @@ async def update_extracted_deal(
             elif normalized_deal.get("isin_text") is not None:
                 updated_deal["isin_text"] = normalized_deal["isin_text"]
                 updated_deal["partial_isin_text"] = None
+            elif pipeline.is_valid_isin(str(raw_isin).strip()):
+                updated_deal["isin_text"] = str(raw_isin).strip().upper()
+                updated_deal["partial_isin_text"] = None
             else:
                 updated_deal["isin_text"] = None
                 updated_deal["partial_isin_text"] = (
@@ -1147,6 +1217,17 @@ async def update_extracted_deal(
             detail="Identification result is unavailable for this deal.",
         )
     identification_results[position] = match_result
+    if (
+        identity_fields
+        | {"owner_side", "maturity_text", "settlement_text", "quantity_text", "ytm"}
+    ).intersection(edited_fields) or updated_deal.get("price") is None:
+        review_reasons, summary_needs_review = pipeline.compute_deal_review_summary(
+            updated_deal,
+            updated_deal.get("identification"),
+            preserve_needs_review=False,
+        )
+        updated_deal["review_reasons"] = review_reasons
+        updated_deal["needs_review"] = bool(summary_needs_review)
     extractions[position] = updated_deal
     session["identification_results"] = identification_results
     review_state = session.setdefault("review_state", {})
@@ -1466,16 +1547,17 @@ def load_sample_file(filename: str):
     raw_text = _decode_uploaded_chat(content_bytes)
 
     upload_id = str(uuid.uuid4())
+    source_hash = hashlib.sha256(content_bytes).hexdigest()
     parsed_messages, parse_report = pipeline.parse_raw_chat_content(
         raw_text,
-        chat_id=upload_id,
+        chat_id=source_hash,
         return_report=True,
     )
 
     _store_upload_session(upload_id, {
         "upload_id": upload_id,
         "filename": safe_name,
-        "source_hash": hashlib.sha256(content_bytes).hexdigest(),
+        "source_hash": source_hash,
         "raw_text": raw_text,
         "parsed_messages": parsed_messages,
         "parse_report": parse_report,

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import re
 import threading
 import uuid
 from datetime import datetime
@@ -25,6 +26,8 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from . import config
 from .deal_stack_matcher import (
+    _is_more_specific_maturity,
+    _maturities_compatible,
     compute_subject_fingerprint,
     extract_bond_features,
     is_bare_acknowledgement_confirmation,
@@ -563,10 +566,16 @@ class DealStackManager:
                 "timestamp": opened_at,
             })
 
-        if features.action == "SELL" and features.sender:
+        if features.explicit_buyer:
+            terms.buyer = features.explicit_buyer
+            _track_evidence("buyer", features.explicit_buyer)
+        if features.explicit_seller:
+            terms.seller = features.explicit_seller
+            _track_evidence("seller", features.explicit_seller)
+        if features.action == "SELL" and features.sender and not terms.seller:
             terms.seller = features.sender
             _track_evidence("seller", features.sender)
-        elif features.action == "BUY" and features.sender:
+        elif features.action == "BUY" and features.sender and not terms.buyer:
             terms.buyer = features.sender
             _track_evidence("buyer", features.sender)
 
@@ -727,10 +736,11 @@ class DealStackManager:
             ),
         )
 
-        # Terminal Status Protection: if stack is already SEALED, never mutate confirmed terms
-        # or regress terminal business status (CONCLUDED / REJECTED).
+        # Terminal Status Protection: if stack is already SEALED, never regress terminal
+        # business status (CONCLUDED / REJECTED) or silently overwrite established terms
+        # with late-arriving / conflicting messages.
         if is_sealed:
-            self._record_post_seal_observations(stack, features, msg_timestamp)
+            self._record_post_seal_observations(stack, features, msg_timestamp, is_late=is_late)
             audit_event = StackEvent(
                 stack_id=stack.stack_id,
                 message_id=msg_id,
@@ -847,13 +857,27 @@ class DealStackManager:
         stack: DealStack,
         features: MessageBondFeatures,
         msg_timestamp: str,
+        is_late: bool = False,
     ) -> None:
         """
-        Record financial values arriving after a stack is SEALED without mutating
-        established deal terms; flags any conflicting terms for human audit.
+        Record financial values and fill missing/compatible details arriving after a
+        stack is SEALED without mutating confirmed conflicting terms or regressing status.
         """
         msg_id = features.message_id
         terms = stack.terms
+        raw_msg = features.message_text
+        sender_name = features.sender
+
+        def _track_evidence(field_name: str, val: Any) -> None:
+            terms.field_evidence.setdefault(field_name, []).append(msg_id)
+            terms.detailed_field_evidence.setdefault(field_name, []).append({
+                "message_id": msg_id,
+                "value": val,
+                "sender": sender_name,
+                "timestamp": msg_timestamp,
+                "post_seal": True,
+                "raw_text": raw_msg,
+            })
 
         def _append_conflict(field: str, existing: Any, incoming: Any) -> None:
             terms.has_conflicting_terms = True
@@ -862,39 +886,123 @@ class DealStackManager:
                 "existing_value": existing,
                 "incoming_value": incoming,
                 "message_id": msg_id,
-                "sender": features.sender,
+                "sender": sender_name,
                 "timestamp": msg_timestamp,
                 "post_seal": True,
-                "raw_text": features.message_text,
+                "raw_text": raw_msg,
             })
 
-        if features.yield_value is not None:
-            terms.yield_history.append({
-                "yield_value": features.yield_value,
-                "sender": features.sender,
-                "message_id": msg_id,
-                "timestamp": msg_timestamp,
-                "post_seal": True,
-            })
-            if terms.yield_value is not None and abs(features.yield_value - terms.yield_value) > 0.0001:
-                _append_conflict("yield_value", terms.yield_value, features.yield_value)
+        # Chronological post-conclusion confirmations can populate missing fields
+        # and refine partial identity fields (e.g. '2029' -> '2029-06-15').
+        if not is_late and stack.status == StackStatus.CONCLUDED:
+            if features.explicit_buyer and not terms.buyer:
+                terms.buyer = features.explicit_buyer
+                _track_evidence("buyer", features.explicit_buyer)
+            if features.explicit_seller and not terms.seller:
+                terms.seller = features.explicit_seller
+                _track_evidence("seller", features.explicit_seller)
+            if features.maturity and (
+                not terms.maturity
+                or _is_more_specific_maturity(features.maturity, terms.maturity)
+            ):
+                terms.maturity = str(features.maturity)
+                stack.maturity = str(features.maturity)
+                _track_evidence("maturity", features.maturity)
+            if features.coupon_rate is not None and terms.coupon_rate is None:
+                terms.coupon_rate = features.coupon_rate
+                stack.coupon_rate = features.coupon_rate
+                _track_evidence("coupon_rate", features.coupon_rate)
+            if features.credit_rating and not terms.credit_rating:
+                terms.credit_rating = features.credit_rating
+                stack.credit_rating = features.credit_rating
+                _track_evidence("credit_rating", features.credit_rating)
+            if features.industry and not terms.industry:
+                terms.industry = features.industry
+                stack.industry = features.industry
+                _track_evidence("industry", features.industry)
+            if features.settlement or features.settlement_date:
+                incoming_settle = features.settlement or "OTHER"
+                if not terms.settlement:
+                    terms.settlement = incoming_settle
+                if features.settlement_date and not terms.settlement_date:
+                    terms.settlement_date = features.settlement_date
+                if features.settlement_text and (
+                    not terms.settlement_text
+                    or (
+                        features.settlement in {"T0", "T1", "T2"}
+                        and "t+" not in terms.settlement_text.casefold()
+                    )
+                ):
+                    terms.settlement_text = features.settlement_text
+                _track_evidence("settlement", features.settlement_date or incoming_settle)
+                terms.settlement_history.append({
+                    "settlement": incoming_settle,
+                    "settlement_date": features.settlement_date,
+                    "settlement_text": features.settlement_text,
+                    "sender": sender_name,
+                    "message_id": msg_id,
+                    "timestamp": msg_timestamp,
+                    "post_seal": True,
+                })
 
         if features.price is not None:
             terms.price_history.append({
                 "price": features.price,
-                "sender": features.sender,
+                "sender": sender_name,
                 "message_id": msg_id,
                 "timestamp": msg_timestamp,
                 "post_seal": True,
             })
-            if terms.price is not None and abs(features.price - terms.price) > 0.0001:
+            if not is_late and stack.status == StackStatus.CONCLUDED and terms.price is None:
+                terms.price = features.price
+                _track_evidence("price", features.price)
+            elif terms.price is not None and abs(features.price - terms.price) > 0.0001:
                 _append_conflict("price", terms.price, features.price)
+
+        if features.yield_value is not None:
+            terms.yield_history.append({
+                "yield_value": features.yield_value,
+                "sender": sender_name,
+                "message_id": msg_id,
+                "timestamp": msg_timestamp,
+                "post_seal": True,
+            })
+            prior_yield_explicit = any(
+                re.search(r"\b(?:ytm|yield)\b", str(item.get("raw_text") or ""), re.I)
+                for item in terms.detailed_field_evidence.get("yield_value", [])
+            )
+            incoming_yield_explicit = bool(
+                re.search(r"\b(?:ytm|yield)\b", raw_msg, re.I)
+            )
+            clarifies_provisional_quote_as_price = (
+                not is_late
+                and stack.status == StackStatus.CONCLUDED
+                and incoming_yield_explicit
+                and not prior_yield_explicit
+                and terms.price is not None
+                and terms.yield_value is not None
+                and abs(terms.price - terms.yield_value) <= 0.0001
+            )
+            if not is_late and stack.status == StackStatus.CONCLUDED and (
+                terms.yield_value is None or clarifies_provisional_quote_as_price
+            ):
+                logger.info(
+                    "Updating stack %s yield_value=%.4f (clarifies prior quote %.4f now recorded as price=%.4f)",
+                    stack.stack_id,
+                    features.yield_value,
+                    terms.yield_value if terms.yield_value is not None else -1.0,
+                    terms.price if terms.price is not None else -1.0,
+                )
+                terms.yield_value = features.yield_value
+                _track_evidence("yield_value", features.yield_value)
+            elif terms.yield_value is not None and abs(features.yield_value - terms.yield_value) > 0.0001:
+                _append_conflict("yield_value", terms.yield_value, features.yield_value)
 
         if features.quantity is not None:
             terms.quantity_history.append({
                 "quantity": features.quantity,
                 "quantity_unit": features.quantity_unit,
-                "sender": features.sender,
+                "sender": sender_name,
                 "message_id": msg_id,
                 "timestamp": msg_timestamp,
                 "post_seal": True,
@@ -909,6 +1017,9 @@ class DealStackManager:
                 )
             ):
                 _append_conflict("quantity", terms.quantity, features.quantity)
+
+        stack.subject_fingerprint = compute_subject_fingerprint(terms)
+        terms.subject_fingerprint = stack.subject_fingerprint
 
         if terms.has_conflicting_terms:
             stack.requires_review = True
@@ -962,6 +1073,11 @@ class DealStackManager:
             if not existing_value:
                 setattr(terms, field_name, incoming_value)
                 setattr(stack, field_name, incoming_value)
+                _track_evidence(field_name, incoming_value)
+            elif field_name == "maturity" and _maturities_compatible(existing_value, incoming_value):
+                if _is_more_specific_maturity(incoming_value, existing_value):
+                    setattr(terms, field_name, incoming_value)
+                    setattr(stack, field_name, incoming_value)
                 _track_evidence(field_name, incoming_value)
             elif _identity_value(existing_value) != _identity_value(incoming_value):
                 _record_conflict(field_name, existing_value, incoming_value)
@@ -1081,6 +1197,13 @@ class DealStackManager:
         if features.action and not terms.action:
             terms.action = features.action
 
+        if features.explicit_buyer and not terms.buyer:
+            terms.buyer = features.explicit_buyer
+            _track_evidence("buyer", features.explicit_buyer)
+        if features.explicit_seller and not terms.seller:
+            terms.seller = features.explicit_seller
+            _track_evidence("seller", features.explicit_seller)
+
         if features.sender:
             if features.sender not in terms.counterparties:
                 terms.counterparties.append(features.sender)
@@ -1122,8 +1245,8 @@ class DealStackManager:
                 issues.append(f"Yield {terms.yield_value}% is outside plausible range [0.0%, 50.0%]")
 
         if terms.price is not None:
-            if not (10.0 <= terms.price <= 300.0):
-                issues.append(f"Clean price {terms.price} is outside plausible range [10.0, 300.0]")
+            if not (0.0 < terms.price <= 300.0):
+                issues.append(f"Clean price {terms.price} is outside plausible range (0.0, 300.0]")
 
         if terms.quantity is not None and terms.quantity <= 0:
             issues.append(f"Quantity must be strictly positive (got {terms.quantity})")

@@ -104,6 +104,8 @@ class MessageBondFeatures(BaseModel):
 
     # Extracted financial negotiation terms
     action: Optional[str] = None      # 'BUY', 'SELL', 'TWO_WAY', 'INQUIRY'
+    explicit_buyer: Optional[str] = None
+    explicit_seller: Optional[str] = None
     quantity: Optional[float] = None
     quantity_unit: Optional[str] = None
     price: Optional[float] = None

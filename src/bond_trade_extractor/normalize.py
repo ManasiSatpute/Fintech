@@ -33,13 +33,18 @@ _PERCENT_RE = re.compile(r"(?<![\d.])(?P<value>\d{1,2}(?:\.\d+)?)\s*%")
 _UNMARKED_YIELD_RE = re.compile(
     r"(?<![\d.])(?P<value>\d{1,2}\.\d{1,4})(?!\d)"
 )
+_APPROX_QUALIFIER = r"(?:approximately|approx\.?|around|about|roughly|nearly|est\.?|estimated|~)"
 _YIELD_CUE = re.compile(
-    r"(?:@|(?:\bbid\b|\boffer\b|\blvl\b|\blevel\b|\bbest\b|\bytm\b|"
-    r"\byield\b|\bcan\s+take\b))\s*[:=]?\s*$",
+    rf"(?:@|(?:\bbid\b|\boffer\b|\blvl\b|\blevel\b|\bbest\b|\bytm\b|"
+    rf"\byield\b|\bcan\s+take\b))\s*(?:[:=]|is|at)?\s*(?:{_APPROX_QUALIFIER}\s*)?$",
     re.I,
 )
 _YIELD_CUE_AFTER = re.compile(
     r"^\s*(?:bid|offer|lvl|level|best|ytm|yield|can\s+take)\b",
+    re.I,
+)
+_COUPON_LABEL_BEFORE = re.compile(
+    r"\bcoupon(?:\s+rate)?\s*[:=]?\s*$",
     re.I,
 )
 _MONTH_ALIASES = {
@@ -292,7 +297,13 @@ def normalize_yield_coupon(
         before = normalized_text[max(0, match.start() - 45):match.start()]
         after = normalized_text[match.end():match.end() + 80]
         issuer_after = issuer_pattern.search(after) if issuer_pattern else None
-        if issuer_after:
+        if _COUPON_LABEL_BEFORE.search(before):
+            coupons.append({
+                "as_said": match.group(0),
+                "value": value,
+                "issuer": issuer_after.group(0) if issuer_after else None,
+            })
+        elif issuer_after:
             coupons.append({
                 "as_said": match.group(0),
                 "value": value,
@@ -352,6 +363,43 @@ def _next_weekday(value: date, weekday: int) -> date:
     return value + timedelta(days=days_ahead or 7)
 
 
+def _parse_explicit_calendar_date(text: str) -> Optional[Tuple[str, date]]:
+    """Parse an explicit numeric or month-name calendar date from text."""
+    iso_match = re.search(r"(?<!\d)(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?!\d)", text)
+    if iso_match:
+        try:
+            year, month, day = map(int, iso_match.groups())
+            return iso_match.group(0), date(year, month, day)
+        except ValueError:
+            pass
+
+    dmy_match = re.search(r"(?<!\d)(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})(?!\d)", text)
+    if dmy_match:
+        first, second, raw_year = map(int, dmy_match.groups())
+        year = raw_year + 2000 if raw_year < 100 else raw_year
+        for day, month in ((first, second), (second, first)):
+            try:
+                return dmy_match.group(0), date(year, month, day)
+            except ValueError:
+                continue
+
+    for pattern in _MATURITY_PATTERNS[:2]:
+        match = pattern.search(text)
+        if not match:
+            continue
+        month_name = match.group("month").casefold()
+        month = _MONTH_ALIASES.get(month_name) or _MONTH_ALIASES.get(month_name[:3])
+        if month is None:
+            continue
+        raw_year = int(match.group("year"))
+        year = raw_year + 2000 if raw_year < 100 else raw_year
+        try:
+            return match.group(0), date(year, month, int(match.group("day")))
+        except ValueError:
+            continue
+    return None
+
+
 def resolve_settlement(
     settlement_text: str,
     message_datetime: datetime,
@@ -366,7 +414,8 @@ def resolve_settlement(
         date.fromisoformat(value)
         for value in (market_holidays if market_holidays is not None else MARKET_HOLIDAYS)
     }
-    normalized = _normalize_text(settlement_text).casefold()
+    normalized_raw = _normalize_text(settlement_text)
+    normalized = normalized_raw.casefold()
     base_date = message_datetime.date()
     t_plus_match = re.search(r"\bt\s*\+\s*(\d+)\b|\bt([012])\b", normalized)
     t_plus = (
@@ -414,6 +463,9 @@ def resolve_settlement(
         relative_date = weekday_date
         relative_label = f"{weekday_label} VD"
 
+    explicit_parsed = _parse_explicit_calendar_date(normalized_raw)
+    explicit_date = explicit_parsed[1] if explicit_parsed is not None else None
+
     tom_t0 = relative_label == "tomorrow" and t_plus == 0
     ambiguous = (
         t_plus is not None
@@ -427,8 +479,16 @@ def resolve_settlement(
     )
     if tom_t0:
         t_plus_date = _next_business_day(base_date, holidays)
+    if (
+        t_plus_date is not None
+        and explicit_date is not None
+        and explicit_date != t_plus_date
+    ):
+        ambiguous = True
     resolved_date = (
-        t_plus_date if t_plus_date is not None else relative_date
+        t_plus_date
+        if t_plus_date is not None
+        else (relative_date if relative_date is not None else explicit_date)
     )
     if resolved_date is None and weekday_date is not None:
         resolved_date = weekday_date
@@ -460,6 +520,14 @@ def resolve_settlement(
 def normalize_maturity(text: str) -> Dict[str, Optional[str]]:
     """Parse maturity text without fabricating an unknown day."""
     normalized = _normalize_text(text)
+    explicit_numeric = _parse_explicit_calendar_date(normalized)
+    if explicit_numeric is not None and re.search(r"^\s*\d|\d[-/.]\d", explicit_numeric[0]):
+        matched_text, parsed_date = explicit_numeric
+        return {
+            "maturity_text": matched_text,
+            "maturity_date": parsed_date.isoformat(),
+            "maturity_ym": parsed_date.isoformat()[:7],
+        }
     for pattern in _MATURITY_PATTERNS:
         match = pattern.search(normalized)
         if not match:

@@ -3,7 +3,7 @@
 from enum import Enum
 from typing import Dict, List, Literal, Optional, Union
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class DealStatus(str, Enum):
@@ -40,6 +40,11 @@ class DealExtraction(BaseModel):
     stack_id: Optional[str] = None
     evidence_message_ids: List[str] = Field(default_factory=list)
     deal_time: Optional[str] = None
+
+    @field_validator("evidence_message_ids", mode="before")
+    @classmethod
+    def _coerce_none_evidence_message_ids(cls, value):
+        return [] if value is None else value
     price_type: Optional[Literal["CLEAN", "DIRTY"]] = None
     spread: Optional[float] = None
     action: Optional[

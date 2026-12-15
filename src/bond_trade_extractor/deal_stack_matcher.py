@@ -17,6 +17,7 @@ with configurable thresholds from config.py.
 
 from __future__ import annotations
 
+import logging
 import re
 import unicodedata
 from datetime import datetime, timezone
@@ -41,10 +42,13 @@ from .isin_utils import extract_isin_from_message
 from .lifecycle import classify_message_lifecycle_event, is_bare_acknowledgement
 from .normalize import (
     is_valid_isin,
+    normalize_maturity,
     normalize_quantity,
     normalize_yield_coupon,
     resolve_settlement,
 )
+
+logger = logging.getLogger(__name__)
 
 
 # --------------------------------------------------------------------------
@@ -136,6 +140,28 @@ _MATURITY_YEAR_RE = re.compile(
 
 _COUPON_IN_NAME_RE = re.compile(
     r"\b(?P<rate>\d{1,2}(?:\.\d{1,4})?)\s*%\s*(?P<name>[A-Za-z0-9\-]+)",
+    re.I,
+)
+_COUPON_LABELED_RE = re.compile(
+    r"\bcoupon(?:\s+rate)?\s*(?:is|:|=)?\s*(?P<rate>\d{1,2}(?:\.\d{1,4})?)\s*%?",
+    re.I,
+)
+_EXPLICIT_BUYER_RE = re.compile(
+    r"\bbuyer\s*(?:is|:|=)\s*(?P<name>[A-Za-z0-9][A-Za-z0-9 ._-]{0,40}?)(?=[,.;!\n]|$)",
+    re.I,
+)
+_EXPLICIT_SELLER_RE = re.compile(
+    r"\bseller\s*(?:is|:|=)\s*(?P<name>[A-Za-z0-9][A-Za-z0-9 ._-]{0,40}?)(?=[,.;!\n]|$)",
+    re.I,
+)
+_SETTLEMENT_SEGMENT_RE = re.compile(
+    r"\b(?:settlement|settle|val(?:ue)?\s+date|t\s*\+\s*[012])\b[^;\n]*",
+    re.I,
+)
+_POST_SEAL_FOLLOWUP_RE = re.compile(
+    r"\b(?:confirming|confirmed|buyer\s*(?:is|:)|seller\s*(?:is|:)|maturity|settlement|"
+    r"credit\s+rating|owner\s+side|initiate(?:\s+the)?\s+deal|deal\s+initiated|"
+    r"isin|identification|will\s+update|please\s+update|once\s+identified)\b",
     re.I,
 )
 
@@ -270,7 +296,7 @@ _COUNTEROFFER_RE = re.compile(
     re.I,
 )
 _CONFIRMATION_RE = re.compile(
-    r"\b(?:done|deal\s+done|trade\s+done|done\s+deal|confirmed|deal\s+confirmed|"
+    r"\b(?:done|deal\s+done|trade\s+done|done\s+deal|confirmed|confirming|deal\s+confirmed|"
     r"booked|executed|done\s+hai|ho\s+gaya|sauda\s+done|pakka|pakka\s+hai|done\s*@|done\s+at)\b",
     re.I,
 )
@@ -283,14 +309,14 @@ _REJECTION_RE = re.compile(
 # INDUSTRY, CREDIT RATING, TENOR & SPREAD PATTERNS
 # --------------------------------------------------------------------------
 
-_RATING_AGENCY_PREFIX = r"(?:CRISIL|ICRA|CARE|IND(?:\s+RATINGS)?|INDIA\s+RATINGS|BRICKWORK|ACUITE|BWR)"
-_RATING_TIERS = r"(?:AAA|AA\+|AA\-|AA|A\+|A\-|A|BBB\+|BBB\-|BBB|A1\+|A1|SOV|SOVEREIGN)"
+_RATING_AGENCY_PREFIX = r"(?i:CRISIL|ICRA|CARE|IND(?:\s+RATINGS)?|INDIA\s+RATINGS|BRICKWORK|ACUITE|BWR)"
+_MULTI_CHAR_RATING_TIERS = r"(?i:AAA|AA\+|AA\-|AA|A\+|A\-|BBB\+|BBB\-|BBB|A1\+|A1|SOV|SOVEREIGN)"
 
 _CREDIT_RATING_RE = re.compile(
-    rf"\b(?:{_RATING_AGENCY_PREFIX}\s+)?(?P<rating>{_RATING_TIERS})(?![A-Za-z0-9+-])(?:\s+(?:rated|rating|paper))?|"
-    rf"\b(?:rated|rating)\s*[:=]?\s*(?:{_RATING_AGENCY_PREFIX}\s+)?(?P<rating2>{_RATING_TIERS})(?![A-Za-z0-9+-])|"
-    rf"\b(?:{_RATING_AGENCY_PREFIX})\s+(?P<rating3>{_RATING_TIERS})(?![A-Za-z0-9+-])",
-    re.I,
+    rf"\b(?:{_RATING_AGENCY_PREFIX}\s+)?(?P<rating>{_MULTI_CHAR_RATING_TIERS})(?![A-Za-z0-9+-])(?:\s+(?i:rated|rating|paper))?|"
+    rf"\b(?i:rated|rating)\s*[:=]?\s*(?:{_RATING_AGENCY_PREFIX}\s+)?(?P<rating2>{_MULTI_CHAR_RATING_TIERS}|[Aa])(?![A-Za-z0-9+-])|"
+    rf"\b(?:{_RATING_AGENCY_PREFIX})\s+(?P<rating3>{_MULTI_CHAR_RATING_TIERS}|[Aa])(?![A-Za-z0-9+-])|"
+    rf"\b(?P<rating4>A)(?![A-Za-z0-9+-])(?=\s+(?:(?:19|20|21)\d{{2}}\b|(?i:rated|rating|paper)\b)|[,.;:)\]]|$)",
 )
 
 _TENOR_RE = re.compile(
@@ -313,6 +339,27 @@ _SETTLEMENT_RE = re.compile(
 # --------------------------------------------------------------------------
 # 2. FEATURE EXTRACTION FUNCTION
 # --------------------------------------------------------------------------
+
+def _strip_settlement_segments_for_maturity(text: str) -> str:
+    """Mask settlement date clauses so settlement dates are not parsed as maturity dates."""
+    def _mask(match: re.Match[str]) -> str:
+        segment = match.group(0)
+        if re.search(r"\b(?:maturity|maturing|mat|due)\b", segment, re.I):
+            return segment
+        return " " * len(segment)
+    return _SETTLEMENT_SEGMENT_RE.sub(_mask, text)
+
+
+def _strip_spans(text: str, spans: Sequence[Tuple[int, int]]) -> str:
+    """Replace matched character spans with spaces while preserving offsets."""
+    if not spans:
+        return text
+    chars = list(text)
+    for start, end in spans:
+        for idx in range(max(0, start), min(len(chars), end)):
+            chars[idx] = " "
+    return "".join(chars)
+
 
 def extract_bond_features(message: Mapping[str, Any]) -> MessageBondFeatures:
     """
@@ -386,9 +433,10 @@ def extract_bond_features(message: Mapping[str, Any]) -> MessageBondFeatures:
             ):
                 issuer = candidate_issuer
 
-    # 5. Maturity Detection (Year or tenor)
+    # 5. Maturity Detection (Year or full date, excluding settlement-date clauses)
     maturity: Optional[str] = None
-    mat_date_match = _MATURITY_DATE_RE.search(raw_text)
+    maturity_scan_text = _strip_settlement_segments_for_maturity(raw_text)
+    mat_date_match = _MATURITY_DATE_RE.search(maturity_scan_text)
     if mat_date_match:
         try:
             parsed_maturity = parse_reference_maturity_date(mat_date_match.group(0))
@@ -396,19 +444,35 @@ def extract_bond_features(message: Mapping[str, Any]) -> MessageBondFeatures:
         except ValueError:
             pass
     if maturity is None:
-        mat_match = _MATURITY_YEAR_RE.search(raw_text)
+        norm_mat = normalize_maturity(maturity_scan_text)
+        if norm_mat.get("maturity_date"):
+            maturity = norm_mat["maturity_date"]
+        elif norm_mat.get("maturity_ym"):
+            maturity = norm_mat["maturity_ym"]
+    if maturity is None:
+        mat_match = _MATURITY_YEAR_RE.search(maturity_scan_text)
         if mat_match:
             maturity = mat_match.group("year")
 
-    # 6. Coupon Rate Detection
+    # 6. Coupon Rate Detection (before yield extraction so coupons are never treated as yields)
     coupon_rate: Optional[float] = None
+    coupon_spans: List[Tuple[int, int]] = []
+    coupon_labeled = _COUPON_LABELED_RE.search(raw_text)
+    if coupon_labeled:
+        try:
+            coupon_rate = float(coupon_labeled.group("rate"))
+            coupon_spans.append(coupon_labeled.span("rate"))
+        except ValueError:
+            pass
     coupon_in_name = _COUPON_IN_NAME_RE.search(raw_text)
     if (
         coupon_in_name
         and coupon_in_name.group("name").casefold() not in _COUPON_NON_NAME_TOKENS
     ):
         try:
-            coupon_rate = float(coupon_in_name.group("rate"))
+            if coupon_rate is None:
+                coupon_rate = float(coupon_in_name.group("rate"))
+            coupon_spans.append((coupon_in_name.start("rate"), coupon_in_name.end("rate") + 1))
         except ValueError:
             pass
     if coupon_rate is None:
@@ -416,6 +480,7 @@ def extract_bond_features(message: Mapping[str, Any]) -> MessageBondFeatures:
         if implicit_match:
             try:
                 coupon_rate = float(implicit_match.group("rate"))
+                coupon_spans.append(implicit_match.span("rate"))
             except ValueError:
                 pass
 
@@ -446,10 +511,37 @@ def extract_bond_features(message: Mapping[str, Any]) -> MessageBondFeatures:
             "millions": "MM",
         }.get(raw_unit, quantity_match.group(2))
 
-    # 8. Yield / Rate / Two-Way Quotes via normalize.py
+    # 8. Separate explicit price, coupon, and yield/rate quotes
     yield_value: Optional[float] = None
     price_value: Optional[float] = None
-    yc_res = normalize_yield_coupon(raw_text)
+    price_spans: List[Tuple[int, int]] = []
+
+    explicit_price_match = re.search(
+        r"\b(?:clean\s+)?price\b\s*(?:is|at|of|:|=)?\s*(\d{1,3}(?:\.\d{1,4})?)(?!\s*%)\b",
+        raw_text,
+        re.I,
+    )
+    if explicit_price_match:
+        try:
+            p_val = float(explicit_price_match.group(1))
+            if 1.0 <= p_val <= 300.0:
+                price_value = p_val
+                price_spans.append(explicit_price_match.span())
+        except ValueError:
+            pass
+    if price_value is None:
+        at_price_match = re.search(r"\b(?:at|@)\s*[:=]?\s*(\d{2,3}(?:\.\d{1,4})?)\b", raw_text, re.I)
+        if at_price_match:
+            try:
+                p_val = float(at_price_match.group(1))
+                if 50.0 <= p_val <= 200.0:
+                    price_value = p_val
+                    price_spans.append(at_price_match.span())
+            except ValueError:
+                pass
+
+    yield_scan_text = _strip_spans(raw_text, coupon_spans + price_spans)
+    yc_res = normalize_yield_coupon(yield_scan_text)
     if yc_res.get("yields"):
         # Take the primary explicit yield quote
         yield_value = float(yc_res["yields"][-1])
@@ -457,10 +549,11 @@ def extract_bond_features(message: Mapping[str, Any]) -> MessageBondFeatures:
         yield_value = float(yc_res["two_way_quotes"][0]["values"][0])
 
     if yield_value is None:
-        # Check yield cues with optional connector (e.g. "offer level is 7.25", "level 7.25", "at 7.25", "7.25 done")
+        # Check yield cues with optional connector/approx qualifier (never treat 'price' as yield)
         cued_yield_match = re.search(
-            r"\b(?:bid|offer|lvl|level|yield|ytm|rate|bhav|price|at|@)\s*(?:is|at|:|=)?\s*(\d{1,2}\.\d{1,4})\b",
-            raw_text,
+            r"\b(?:bid|offer|lvl|level|yield|ytm|rate|bhav|at|@)\s*(?:is|at|:|=)?\s*"
+            r"(?:(?:approximately|approx\.?|around|about|roughly|nearly|~)\s*)?(\d{1,2}\.\d{1,4})\b",
+            yield_scan_text,
             re.I,
         )
         if cued_yield_match:
@@ -475,7 +568,7 @@ def extract_bond_features(message: Mapping[str, Any]) -> MessageBondFeatures:
         # Check for standalone decimal rate (e.g. "7.25", "7.245?", "6.795 done")
         standalone_match = re.search(
             r"(?:^|[^\d.])(?P<val>\d{1,2}\.\d{1,4})(?:\s*%|\s*\?|\s+done|\s*$)",
-            raw_text,
+            yield_scan_text,
             re.I,
         )
         if standalone_match:
@@ -489,23 +582,13 @@ def extract_bond_features(message: Mapping[str, Any]) -> MessageBondFeatures:
         agreeing_yield = re.search(
             r"(?:^|[^\d.])(?P<val>\d{1,2}\.\d{1,4})"
             r"(?:\s*(?:works|final|ok|okay|done|confirmed|accept|close))\b",
-            raw_text,
+            yield_scan_text,
             re.I,
         )
         if agreeing_yield:
             candidate_yield = float(agreeing_yield.group("val"))
             if 3.0 <= candidate_yield <= 25.0:
                 yield_value = candidate_yield
-
-    # Check for clean price (around 90.0 - 115.0 with price cues or standalone after @)
-    price_match = re.search(r"\b(?:price|clean\s+price|at|@)\s*[:=]?\s*(\d{2,3}(?:\.\d{1,4})?)\b", raw_text, re.I)
-    if price_match:
-        try:
-            p_val = float(price_match.group(1))
-            if 50.0 <= p_val <= 200.0 and p_val != yield_value:
-                price_value = p_val
-        except ValueError:
-            pass
 
     # If coupon wasn't found above, check normalize_yield_coupon coupons
     if coupon_rate is None and yc_res.get("coupons"):
@@ -519,6 +602,7 @@ def extract_bond_features(message: Mapping[str, Any]) -> MessageBondFeatures:
             rating_match.group("rating")
             or rating_match.group("rating2")
             or rating_match.group("rating3")
+            or rating_match.group("rating4")
         )
         if matched_str:
             norm_rating = matched_str.strip().upper()
@@ -575,7 +659,16 @@ def extract_bond_features(message: Mapping[str, Any]) -> MessageBondFeatures:
         settlement = settle_res.get("label")
         settlement_date = settle_res.get("settlement_date")
 
-    # 9. Action / Trading Intent
+    # 9. Action / Explicit Roles / Trading Intent
+    explicit_buyer: Optional[str] = None
+    explicit_seller: Optional[str] = None
+    buyer_match = _EXPLICIT_BUYER_RE.search(raw_text)
+    if buyer_match:
+        explicit_buyer = buyer_match.group("name").strip()
+    seller_match = _EXPLICIT_SELLER_RE.search(raw_text)
+    if seller_match:
+        explicit_seller = seller_match.group("name").strip()
+
     action: Optional[str] = None
     if _TWO_WAY_ACTION_RE.search(raw_text):
         action = "TWO_WAY"
@@ -594,8 +687,13 @@ def extract_bond_features(message: Mapping[str, Any]) -> MessageBondFeatures:
         or (price_value is not None)
         or (spread is not None)
         or (settlement is not None)
+        or (settlement_date is not None)
+        or (maturity is not None)
+        or (coupon_rate is not None)
         or (credit_rating is not None)
         or (tenor is not None)
+        or (explicit_buyer is not None)
+        or (explicit_seller is not None)
         or (instrument and (maturity or coupon_rate or quantity or tenor))
         or (issuer and (maturity or coupon_rate or quantity or tenor or credit_rating or industry))
         or (action in ("BUY", "SELL", "TWO_WAY") and (quantity or yield_value or maturity or tenor or spread or settlement))
@@ -615,7 +713,7 @@ def extract_bond_features(message: Mapping[str, Any]) -> MessageBondFeatures:
     if lifecycle_type in ("NO_LIFECYCLE_CHANGE", "AMBIGUOUS"):
         if _REJECTION_RE.search(raw_text):
             lifecycle_type = "TRADE_REJECTED"
-        elif _CONFIRMATION_RE.search(raw_text) and has_bond_terms:
+        elif _CONFIRMATION_RE.search(raw_text) and has_bond_terms and "?" not in raw_text:
             lifecycle_type = "DEAL_CONFIRMED"
 
     if has_bond_terms or reply_to_id or isin_candidate:
@@ -648,6 +746,8 @@ def extract_bond_features(message: Mapping[str, Any]) -> MessageBondFeatures:
         settlement_date=settlement_date,
         settlement_text=settlement_text,
         action=action,
+        explicit_buyer=explicit_buyer,
+        explicit_seller=explicit_seller,
         has_bond_terms=has_bond_terms,
         is_noise=is_noise,
         lifecycle_event_type=lifecycle_type,
@@ -689,6 +789,65 @@ def compute_subject_fingerprint(
     return "BOND:UNKNOWN"
 
 
+def _parse_maturity_tuple(value: Any) -> Optional[Tuple[int, Optional[int], Optional[int]]]:
+    if value is None:
+        return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    year_only = re.fullmatch(r"(19|20|21)\d{2}", raw)
+    if year_only:
+        return int(raw), None, None
+    ym_match = re.fullmatch(r"((?:19|20|21)\d{2})[-/](\d{1,2})", raw)
+    if ym_match:
+        return int(ym_match.group(1)), int(ym_match.group(2)), None
+    iso_match = re.fullmatch(r"((?:19|20|21)\d{2})[-/](\d{1,2})[-/](\d{1,2})", raw)
+    if iso_match:
+        return int(iso_match.group(1)), int(iso_match.group(2)), int(iso_match.group(3))
+    norm = normalize_maturity(raw)
+    if norm.get("maturity_date"):
+        parts = norm["maturity_date"].split("-")
+        return int(parts[0]), int(parts[1]), int(parts[2])
+    if norm.get("maturity_ym"):
+        parts = norm["maturity_ym"].split("-")
+        return int(parts[0]), int(parts[1]), None
+    try:
+        parsed = parse_reference_maturity_date(raw)
+        return (parsed.year, parsed.month, parsed.day) if parsed else None
+    except ValueError:
+        return None
+
+
+def _maturities_compatible(first: Any, second: Any) -> bool:
+    if first is None or second is None:
+        return True
+    p1 = _parse_maturity_tuple(first)
+    p2 = _parse_maturity_tuple(second)
+    if p1 is None or p2 is None:
+        return _normalize_subject_dimension(first) == _normalize_subject_dimension(second)
+    y1, m1, d1 = p1
+    y2, m2, d2 = p2
+    if y1 != y2:
+        return False
+    if m1 is not None and m2 is not None and m1 != m2:
+        return False
+    if d1 is not None and d2 is not None and d1 != d2:
+        return False
+    return True
+
+
+def _is_more_specific_maturity(incoming: Any, established: Any) -> bool:
+    if not _maturities_compatible(incoming, established):
+        return False
+    p_in = _parse_maturity_tuple(incoming)
+    p_est = _parse_maturity_tuple(established)
+    if p_in is None or p_est is None:
+        return False
+    in_precision = sum(part is not None for part in p_in)
+    est_precision = sum(part is not None for part in p_est)
+    return in_precision > est_precision
+
+
 def _check_hard_conflicts(
     features: MessageBondFeatures,
     stack: DealStack,
@@ -707,7 +866,6 @@ def _check_hard_conflicts(
             features.credit_rating,
             stack.credit_rating or stack.terms.credit_rating,
         ),
-        ("maturity", features.maturity, stack.maturity or stack.terms.maturity),
         ("tenor", features.tenor, stack.tenor or stack.terms.tenor),
     )
     for dimension, incoming, established in dimensions:
@@ -721,6 +879,28 @@ def _check_hard_conflicts(
                 True,
                 f"Differing {dimension}: '{incoming}' vs stack '{established}'",
             )
+
+    established_maturity = stack.maturity or stack.terms.maturity
+    if (
+        features.maturity is not None
+        and established_maturity is not None
+        and not _maturities_compatible(features.maturity, established_maturity)
+    ):
+        return (
+            True,
+            f"Differing maturity: '{features.maturity}' vs stack '{established_maturity}'",
+        )
+
+    established_coupon = stack.coupon_rate if stack.coupon_rate is not None else stack.terms.coupon_rate
+    if (
+        features.coupon_rate is not None
+        and established_coupon is not None
+        and abs(features.coupon_rate - established_coupon) > 0.01
+    ):
+        return (
+            True,
+            f"Differing coupon rate: '{features.coupon_rate}%' vs stack '{established_coupon}%'",
+        )
 
     return False, None
 
@@ -830,7 +1010,7 @@ def score_stack_candidate(
     maturity_coupon_score = 0.0
     stack_maturity = stack.maturity or stack.terms.maturity
     if features.maturity and stack_maturity:
-        if _normalize_subject_dimension(features.maturity) == _normalize_subject_dimension(stack_maturity):
+        if _maturities_compatible(features.maturity, stack_maturity):
             maturity_coupon_score += 0.20
             reasons.append(f"Maturity match ({features.maturity})")
     elif features.maturity or stack_maturity:
@@ -1316,6 +1496,134 @@ def _active_acknowledgement_candidates(
 # 5. ORCHESTRATION & ASSIGNMENT LOGIC
 # --------------------------------------------------------------------------
 
+def _is_opening_negotiation_message(features: MessageBondFeatures) -> bool:
+    """Return True only when a message opens a new trade negotiation rather than confirming/recapping."""
+    if features.action not in ("BUY", "SELL", "TWO_WAY", "INQUIRY"):
+        return False
+    if _CONFIRMATION_RE.search(features.message_text) and not re.search(
+        r"\b(?:another|new\s+deal|fresh|also\s+looking)\b",
+        features.message_text,
+        re.I,
+    ):
+        return False
+    return bool(features.isin or features.instrument or features.issuer)
+
+
+def _match_recent_sealed_stack(
+    features: MessageBondFeatures,
+    historical_stacks: Sequence[DealStack],
+    assigned_at: str,
+) -> Optional[StackAssignmentResult]:
+    """
+    Associate post-conclusion confirmations, attribute verifications, and operational
+    follow-ups back to a recently concluded canonical stack instead of spawning a
+    duplicate deal stack or leaving messages unassigned.
+    """
+    if not historical_stacks or not features.sender:
+        return None
+
+    time_window_seconds = config.STACK_POST_SEAL_MINUTES * 60
+    has_followup_cue = bool(_POST_SEAL_FOLLOWUP_RE.search(features.message_text))
+    has_confirmation_cue = bool(_CONFIRMATION_RE.search(features.message_text)) and "?" not in features.message_text
+    has_detail_payload = bool(
+        features.explicit_buyer
+        or features.explicit_seller
+        or features.settlement is not None
+        or features.settlement_date is not None
+        or features.maturity is not None
+        or features.coupon_rate is not None
+        or features.price is not None
+        or features.yield_value is not None
+        or features.credit_rating is not None
+        or features.isin is not None
+        or has_followup_cue
+        or has_confirmation_cue
+    )
+    if not has_detail_payload:
+        return None
+    if _is_opening_negotiation_message(features):
+        return None
+
+    candidates: List[Tuple[float, DealStack, List[str]]] = []
+    for stack in historical_stacks:
+        if stack.status != StackStatus.CONCLUDED:
+            continue
+        gap = _stack_activity_gap_seconds(features.timestamp, stack)
+        if gap is None or not (0 <= gap <= time_window_seconds):
+            continue
+        participants = _stack_participants(stack)
+        if features.sender not in participants:
+            continue
+        is_conflict, _ = _check_hard_conflicts(features, stack)
+        if is_conflict:
+            continue
+        if (
+            features.quantity is not None
+            and stack.terms.quantity is not None
+            and not quantities_match(
+                features.quantity,
+                features.quantity_unit,
+                stack.terms.quantity,
+                stack.terms.quantity_unit,
+            )
+        ):
+            continue
+
+        reasons = ["Existing counterparty continuing recently concluded deal"]
+        if has_confirmation_cue and features.yield_value is not None and stack.terms.yield_value is not None:
+            if abs(features.yield_value - stack.terms.yield_value) <= 0.0001:
+                reasons.append("Confirmation recap matches concluded rate")
+            else:
+                continue
+        elif features.price is not None and stack.terms.price is not None:
+            if abs(features.price - stack.terms.price) > 0.0001:
+                continue
+        elif (
+            features.price is not None
+            and stack.terms.price is None
+            and stack.terms.yield_value is not None
+            and abs(features.price - stack.terms.yield_value) <= 0.0001
+        ):
+            reasons.append("Explicit price clarifies concluded rate")
+
+        if has_followup_cue:
+            reasons.append("Post-conclusion field/workflow follow-up")
+        candidates.append((gap, stack, reasons))
+
+    if not candidates:
+        return None
+
+    min_gap = min(gap for gap, _, _ in candidates)
+    nearest = [(stack, reasons) for gap, stack, reasons in candidates if abs(gap - min_gap) <= 60.0]
+    if len(nearest) == 1:
+        stack, reasons = nearest[0]
+        logger.info(
+            "Assigned post-conclusion message %s (%s) to canonical sealed stack %s: %s",
+            features.message_id,
+            features.sender,
+            stack.stack_id,
+            "; ".join(reasons),
+        )
+        return StackAssignmentResult(
+            message_id=features.message_id,
+            decision=AssignmentDecision.ASSIGN_EXISTING,
+            assigned_stack_id=stack.stack_id,
+            confidence_score=0.92,
+            assignment_reason="; ".join(reasons),
+            candidate_matches=[
+                CandidateMatchScore(
+                    stack_id=stack.stack_id,
+                    total_score=0.92,
+                    reasons=reasons,
+                )
+            ],
+            requires_human_review=False,
+            assigned_at=assigned_at,
+            extracted_features=features,
+        )
+    return None
+
+
 def match_message_to_stacks(
     message: Mapping[str, Any] | MessageBondFeatures,
     active_stacks: Sequence[DealStack],
@@ -1560,8 +1868,11 @@ def match_message_to_stacks(
     ):
         is_opening_quote = True
 
-    # Case A: No active stacks in chat, and message has bond negotiation evidence
+    # Case A: No active stacks in chat, check post-conclusion sealed stacks before opening a duplicate stack
     if not active_stacks:
+        sealed_match = _match_recent_sealed_stack(features, historical_stacks, assigned_at)
+        if sealed_match is not None:
+            return sealed_match
         if is_opening_quote:
             return StackAssignmentResult(
                 message_id=features.message_id,
@@ -1596,6 +1907,9 @@ def match_message_to_stacks(
 
     # Case B: All active stacks conflict with this message's bond identity
     if active_stacks and not valid_candidates:
+        sealed_match = _match_recent_sealed_stack(features, historical_stacks, assigned_at)
+        if sealed_match is not None:
+            return sealed_match
         if is_opening_quote:
             return StackAssignmentResult(
                 message_id=features.message_id,
@@ -1640,6 +1954,13 @@ def match_message_to_stacks(
         features.price is not None
         or features.yield_value is not None
         or features.quantity is not None
+        or features.settlement is not None
+        or features.settlement_date is not None
+        or features.maturity is not None
+        or features.coupon_rate is not None
+        or features.credit_rating is not None
+        or features.explicit_buyer is not None
+        or features.explicit_seller is not None
         or features.action in ("BUY", "SELL", "TWO_WAY", "INQUIRY")
     )
     if len(active_stacks) == 1 and trade_signal and features.sender:
@@ -1733,18 +2054,34 @@ def match_message_to_stacks(
                     extracted_features=features,
                 )
 
-        # In a single-stack context, a clear continuation (e.g. price counter, negotiation step)
-        if len(active_stacks) == 1 and (
+        # In a single-stack context, a clear continuation or counterparty update
+        if len(valid_candidates) == 1 and (
+            len(active_stacks) == 1
+            or (features.sender and features.sender in _stack_participants(
+                next(s for s in active_stacks if s.stack_id == top_candidate.stack_id)
+            ))
+        ) and (
             EvidenceTier.NEGOTIATION_CONTINUITY.value in top_candidate.breakdown
             or EvidenceTier.COUNTERPARTY_CONTINUITY.value in top_candidate.breakdown
             or EvidenceTier.TERMS_CONTINUITY.value in top_candidate.breakdown
         ):
+            logger.info(
+                "Resolved single non-conflicting candidate %s for message %s (score=%.2f)",
+                top_candidate.stack_id,
+                features.message_id,
+                top_candidate.total_score,
+            )
+            label = (
+                "single active stack"
+                if len(active_stacks) == 1
+                else "single candidate stack"
+            )
             return StackAssignmentResult(
                 message_id=features.message_id,
                 decision=AssignmentDecision.ASSIGN_EXISTING,
                 assigned_stack_id=top_candidate.stack_id,
                 confidence_score=top_candidate.total_score,
-                assignment_reason=f"Contextual continuation in single active stack: {'; '.join(top_candidate.reasons)}",
+                assignment_reason=f"Contextual continuation in {label}: {'; '.join(top_candidate.reasons)}",
                 candidate_matches=candidate_scores,
                 requires_human_review=False,
                 assigned_at=assigned_at,

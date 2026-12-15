@@ -19,7 +19,7 @@ from collections import Counter
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional, Tuple, Union
+from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple, Union
 
 import ollama
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -1621,12 +1621,18 @@ def _value_appears_in_lines(field: str, value: Any, lines: List[str]) -> bool:
             )
             if field == "ytm":
                 numeric_line = re.sub(
+                    r"\b(?:clean\s+)?price\b\s*(?:(?:is|at|of)\s+|[:=@-]\s*)?\d+(?:[.,]\d+)?(?![\d.,]|\s*%)",
+                    " ",
+                    numeric_line,
+                    flags=re.I,
+                )
+                numeric_line = re.sub(
                     r"\b(?:19|20|21)\d{2}\b",
                     " ",
                     numeric_line,
                 )
                 numeric_line = re.sub(
-                    r"(?<![\w.])\d+(?:[.,]\d+)?\s*%\s+(?!(?:ytm|yield|bid|bids|offer|offers|ask|lvl|level|at|only|firm|done|semi(?:[- ]?annual)?|annual(?:ized)?|pa|per|for|on|in|is|or|to|with)\b)[A-Za-z]{2,}\b",
+                    r"(?<![\w.])\d+(?:[.,]\d+)?\s*%\s+(?!(?:ytm|yield|bid|bids|offer|offers|ask|lvl|level|at|only|firm|done|approx(?:imately)?|around|about|semi(?:[- ]?annual)?|annual(?:ized)?|pa|per|for|on|in|is|or|to|with)\b)[A-Za-z]{2,}\b",
                     " ",
                     numeric_line,
                     flags=re.I,
@@ -1647,12 +1653,22 @@ def _value_appears_in_lines(field: str, value: Any, lines: List[str]) -> bool:
                     return True
         return False
     if field == "owner_side":
+        has_own_marker = any(
+            "[own]" in _evidence_body(line).casefold()
+            for line in lines
+        )
+        owner_unset_explicit = any(
+            re.search(r"\bowner\s+side\s+(?:not\s+set|unset|unknown|pending)\b", _evidence_body(line), re.I)
+            for line in lines
+        )
+        if owner_unset_explicit:
+            return value == "UNKNOWN"
         speaker_lines = [
             (line, side)
             for line in lines
             if (side := _speaker_trade_side(_evidence_body(line))) is not None
         ]
-        if not speaker_lines:
+        if not speaker_lines or not has_own_marker:
             return value == "UNKNOWN"
         if value == "UNKNOWN":
             return False
@@ -1704,6 +1720,20 @@ def _value_appears_in_lines(field: str, value: Any, lines: List[str]) -> bool:
                 or normalized_value in _evidence_normalize(body)
             ):
                 return True
+        return False
+    if field == "maturity_text":
+        normalized_value = _evidence_normalize(str(value))
+        if any(
+            normalized_value and normalized_value in _evidence_normalize(line)
+            for line in bodies
+        ):
+            return True
+        wanted_maturity = normalize_maturity(str(value)).get("maturity_date")
+        if wanted_maturity:
+            return any(
+                normalize_maturity(line).get("maturity_date") == wanted_maturity
+                for line in bodies
+            )
         return False
     return any(
         normalized_value
@@ -1854,6 +1884,13 @@ def _evidence_check(
             "action",
         } or value is None:
             continue
+        if (
+            field in {"ytm_is_two_way", "is_indicative"}
+            and value is False
+            and not (isinstance(evidence, dict) and evidence.get(field))
+        ):
+            verified[field] = True
+            continue
         selected_lines = _field_evidence_lines(field, value, evidence, lines)
         cited_lines[field] = selected_lines
         is_verified = _value_appears_in_lines(field, value, selected_lines)
@@ -1933,6 +1970,19 @@ def _correct_owner_side_from_cited_lines(
         for line in owner_lines
     ):
         correction = "SELL"
+
+    has_own_marker = bool(owner_lines)
+    owner_unset_explicit = any(
+        re.search(r"\bowner\s+side\s+(?:not\s+set|unset|unknown|pending)\b", body, re.I)
+        for body in bodies
+    )
+    if owner_unset_explicit and not has_own_marker:
+        if deal.get("owner_side") in {"BUY", "SELL"}:
+            deal["owner_side"] = "UNKNOWN"
+            warnings[:] = [w for w in warnings if w != "unsupported_owner_side"]
+            if "side_corrected" not in warnings:
+                warnings.append("side_corrected")
+        return
 
     has_isin_with_units = any(
         re.search(r"\b[A-Z]{2}[A-Z0-9]{10}\b", body, re.IGNORECASE)
@@ -2027,11 +2077,26 @@ def _normalize_extracted_fields(
     )
     deal["maturity_date"] = maturity["maturity_date"]
     deal["maturity_ym"] = maturity["maturity_ym"]
-    if maturity_text is not None and maturity["maturity_date"] is None and maturity["maturity_ym"] is None:
+    is_year_only_maturity = bool(
+        maturity_text is not None
+        and re.fullmatch(r"(?:19|20|21)\d{2}", str(maturity_text).strip())
+    )
+    if (
+        maturity_text is not None
+        and not is_year_only_maturity
+        and maturity["maturity_date"] is None
+        and maturity["maturity_ym"] is None
+    ):
         warnings.append("unparsed_maturity_text")
         needs_review = True
 
     ytm_text = deal.get("ytm")
+    ytm_lines = cited_lines.get("ytm", [])
+    ytm_approx_re = re.compile(r"\b(?:approximately|approx\.?|around|about|roughly|nearly|estimated|est\.?)\b|~", re.I)
+    deal["ytm_is_approximate"] = bool(
+        (ytm_text is not None and ytm_approx_re.search(str(ytm_text)))
+        or any(ytm_approx_re.search(line) for line in ytm_lines)
+    )
     if ytm_text is not None:
         clean_ytm = str(ytm_text).replace("%", "").strip()
         parsed_number = None
@@ -2115,6 +2180,7 @@ def _conclusion_check(
     deal: Dict[str, Any],
     verified: Dict[str, bool],
     cited_lines: Dict[str, List[str]],
+    confirmed_by_stack: bool = False,
 ) -> List[str]:
     missing = []
     identity_verified = any(
@@ -2139,6 +2205,8 @@ def _conclusion_check(
         missing.append("owner_side_or_buyer_text_or_seller_text")
 
     term_fields = ["ytm", "price"]
+    if confirmed_by_stack:
+        term_fields.extend(["bond_identity_text", "quantity_text"])
     term_line_numbers = [
         int(match.group(1))
         for field in term_fields
@@ -2188,6 +2256,232 @@ def _stack_status_citation(
             continue
         return citation
     return None
+
+
+def _extract_explicit_price_candidates(
+    numbered_lines: Dict[str, str],
+) -> List[Tuple[str, str, float]]:
+    price_expression = re.compile(
+        r"\b(?:clean\s+)?price\b\s*"
+        r"(?:(?:is|at|of)\s+|[:=@-]\s*)?"
+        r"(?P<number>\d+(?:[.,]\d+)?)"
+        r"(?![\d.,]|\s*%)",
+        re.IGNORECASE,
+    )
+    candidates: List[Tuple[str, str, float]] = []
+    for ref, line in numbered_lines.items():
+        body = unicodedata.normalize("NFKC", _evidence_body(line)).translate(_EVIDENCE_DIGITS)
+        for match in price_expression.finditer(body):
+            try:
+                value = float(match.group("number").replace(",", ""))
+            except ValueError:
+                continue
+            if 0.0 < value <= 300.0:
+                candidates.append((ref, line, value))
+    return candidates
+
+
+def _extract_explicit_ytm_candidates(
+    numbered_lines: Dict[str, str],
+) -> List[Tuple[str, str, float, bool]]:
+    ytm_cue_re = re.compile(r"\b(?:ytm|yield)\b", re.IGNORECASE)
+    approx_re = re.compile(
+        r"\b(?:approximately|approx\.?|around|about|roughly|nearly|estimated|est\.?)\b|~",
+        re.IGNORECASE,
+    )
+    candidates: List[Tuple[str, str, float, bool]] = []
+    for ref, line in numbered_lines.items():
+        body = _evidence_body(line)
+        if not ytm_cue_re.search(body):
+            continue
+        parsed = normalize_yield_coupon(body)
+        if parsed["two_way_quotes"]:
+            continue
+        for y_val in parsed["yields"]:
+            if 3.0 <= y_val <= 25.0:
+                candidates.append((ref, line, float(y_val), bool(approx_re.search(body))))
+    return candidates
+
+
+def _number_has_explicit_yield_cue(lines: List[str], target_value: float) -> bool:
+    percent_or_ytm_re = re.compile(
+        r"(?:\b(?:ytm|yield)\b.{0,30}?(?P<num_after>\d+(?:[.,]\d+)?)"
+        r"|(?P<num_before>\d+(?:[.,]\d+)?)\s*%)",
+        re.IGNORECASE,
+    )
+    target_str = f"{target_value:g}"
+    for line in lines:
+        body = _evidence_body(line)
+        cleaned = re.sub(
+            r"\b(?:coupon|cpn)\b\s*(?:(?:is|at|of)\s+|[:=@-]\s*)?\d+(?:[.,]\d+)?\s*%?",
+            " ",
+            body,
+            flags=re.IGNORECASE,
+        )
+        cleaned = re.sub(
+            r"\b(?:clean\s+)?price\b\s*(?:(?:is|at|of)\s+|[:=@-]\s*)?\d+(?:[.,]\d+)?(?![\d.,]|\s*%)",
+            " ",
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+        for match in percent_or_ytm_re.finditer(cleaned):
+            raw_num = match.group("num_after") or match.group("num_before")
+            if raw_num and _same_number(target_str, raw_num.replace(",", "")):
+                return True
+    return False
+
+
+def _refine_maturity_from_context(
+    validated: Dict[str, Any],
+    verified: Dict[str, bool],
+    cited_lines: Dict[str, List[str]],
+    context_snippet: Optional[str],
+    warnings: List[str],
+) -> None:
+    numbered = _numbered_lines(context_snippet)
+    if not numbered:
+        return
+    current_mat = validated.get("maturity_text")
+    year_only_match = (
+        re.fullmatch(r"((?:19|20|21)\d{2})", str(current_mat).strip())
+        if current_mat is not None
+        else None
+    )
+    if current_mat is not None and not year_only_match and validated.get("maturity_date"):
+        return
+    if current_mat is None:
+        return
+
+    expected_year = year_only_match.group(1) if year_only_match else None
+    maturity_cue_re = re.compile(
+        r"\b(?:maturity|maturing|mat\.?|due)\b[^;\n]{0,20}?"
+        r"(?P<raw>(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/.](?:[A-Za-z]{3}|\d{1,2})[-/.]\d{2,4}))",
+        re.IGNORECASE,
+    )
+    settlement_guard_re = re.compile(
+        r"\b(?:settlement|settle|val(?:ue)?\s+date|t\s*\+\s*[012])\b[^;\n]*",
+        re.IGNORECASE,
+    )
+    candidates: List[Tuple[str, str, str, Dict[str, Optional[str]]]] = []
+    for ref, line in numbered.items():
+        body = settlement_guard_re.sub(" ", _evidence_body(line))
+        for match in maturity_cue_re.finditer(body):
+            raw_date = match.group("raw")
+            parsed = normalize_maturity(raw_date)
+            full_date = parsed.get("maturity_date")
+            if not full_date:
+                continue
+            if expected_year and not full_date.startswith(expected_year):
+                continue
+            candidates.append((ref, line, raw_date, parsed))
+
+    if not candidates:
+        return
+    distinct_dates = {c[3]["maturity_date"] for c in candidates}
+    if len(distinct_dates) != 1:
+        return
+    ref, line, raw_date, parsed = candidates[-1]
+    validated["maturity_text"] = raw_date
+    validated["maturity_date"] = parsed["maturity_date"]
+    validated["maturity_ym"] = parsed["maturity_ym"]
+    verified["maturity_text"] = True
+    evidence_map = validated.get("evidence")
+    if not isinstance(evidence_map, dict):
+        evidence_map = {}
+        validated["evidence"] = evidence_map
+    existing_refs = list(evidence_map.get("maturity_text") or [])
+    if ref not in existing_refs:
+        existing_refs.append(ref)
+    evidence_map["maturity_text"] = existing_refs
+    cited_lines["maturity_text"] = [*cited_lines.get("maturity_text", []), line]
+    if "unparsed_maturity_text" in warnings:
+        warnings[:] = [w for w in warnings if w != "unparsed_maturity_text"]
+
+
+def _reconcile_price_and_ytm(
+    validated: Dict[str, Any],
+    verified: Dict[str, bool],
+    cited_lines: Dict[str, List[str]],
+    context_snippet: Optional[str],
+    warnings: List[str],
+) -> None:
+    numbered = _numbered_lines(context_snippet)
+    if not numbered:
+        return
+    all_lines = list(numbered.values())
+    evidence_map = validated.get("evidence")
+    if not isinstance(evidence_map, dict):
+        evidence_map = {}
+        validated["evidence"] = evidence_map
+
+    explicit_prices = _extract_explicit_price_candidates(numbered)
+    explicit_ytms = _extract_explicit_ytm_candidates(numbered)
+    ytm_cleared_from_price = False
+
+    ytm_val = validated.get("ytm")
+    price_val = validated.get("price")
+    if isinstance(ytm_val, (int, float)) and not isinstance(ytm_val, bool):
+        is_price_labeled = _has_explicit_price_label(ytm_val, all_lines)
+        same_as_price = (
+            isinstance(price_val, (int, float))
+            and not isinstance(price_val, bool)
+            and abs(float(ytm_val) - float(price_val)) <= 1e-4
+        )
+        has_explicit_yield = _number_has_explicit_yield_cue(all_lines, float(ytm_val))
+        if (is_price_labeled or same_as_price) and not has_explicit_yield:
+            if validated.get("price") is None and is_price_labeled:
+                validated["price"] = float(ytm_val)
+                verified["price"] = True
+                matching_price = [
+                    (ref, line)
+                    for ref, line, val in explicit_prices
+                    if abs(val - float(ytm_val)) <= 1e-4
+                ]
+                if matching_price:
+                    ref, line = matching_price[-1]
+                    evidence_map["price"] = [ref]
+                    cited_lines["price"] = [line]
+            validated["ytm"] = None
+            validated["ytm_values"] = []
+            validated["ytm_is_approximate"] = False
+            verified["ytm"] = False
+            cited_lines["ytm"] = []
+            evidence_map.pop("ytm", None)
+            ytm_cleared_from_price = True
+            if "ytm_inferred_from_price_cleared" not in warnings:
+                warnings.append("ytm_inferred_from_price_cleared")
+
+    if validated.get("price") is None and explicit_prices:
+        distinct_prices = {round(val, 4) for _, _, val in explicit_prices}
+        has_verified_model_ytm = (
+            validated.get("ytm") is not None
+            and "unsupported_ytm" not in warnings
+        )
+        if ytm_cleared_from_price or (
+            has_verified_model_ytm and (len(distinct_prices) == 1 or explicit_ytms)
+        ):
+            ref, line, p_val = explicit_prices[-1]
+            validated["price"] = p_val
+            verified["price"] = True
+            evidence_map["price"] = [ref]
+            cited_lines["price"] = [line]
+
+    if validated.get("ytm") is None and explicit_ytms:
+        ref, line, y_val, is_approx = explicit_ytms[-1]
+        validated["ytm"] = y_val
+        validated["ytm_values"] = [y_val]
+        validated["ytm_is_approximate"] = is_approx
+        verified["ytm"] = True
+        evidence_map["ytm"] = [ref]
+        cited_lines["ytm"] = [line]
+        if validated.get("price") is None and explicit_prices:
+            distinct_prices = {round(val, 4) for _, _, val in explicit_prices}
+            if len(distinct_prices) == 1:
+                p_ref, p_line, p_val = explicit_prices[-1]
+                validated["price"] = p_val
+                verified["price"] = True
+                evidence_map["price"] = [p_ref]
+                cited_lines["price"] = [p_line]
 
 
 def validate_extraction(
@@ -2337,8 +2631,27 @@ def validate_extraction(
         cited_lines,
     )
     warnings.extend(normalization_warnings)
+    _reconcile_price_and_ytm(
+        validated,
+        verified,
+        cited_lines,
+        context_snippet,
+        warnings,
+    )
+    _refine_maturity_from_context(
+        validated,
+        verified,
+        cited_lines,
+        context_snippet,
+        warnings,
+    )
 
-    missing_fields = _conclusion_check(validated, verified, cited_lines)
+    missing_fields = _conclusion_check(
+        validated,
+        verified,
+        cited_lines,
+        confirmed_by_stack=bool(stack_status_hint == "CONCLUDED" and confirmed_citations),
+    )
     original_status = validated.get("status")
     if original_status == "REJECTED" and not rejected_citations:
         cancellation_linked = (
@@ -2423,3 +2736,547 @@ def identify_extracted_bond(
         reference_error,
         government_reference_index,
     )
+
+
+def compute_deal_review_summary(
+    deal: Dict[str, Any],
+    identification: Optional[Dict[str, Any]] = None,
+    *,
+    preserve_needs_review: bool = True,
+) -> Tuple[List[str], bool]:
+    """Build deduplicated human-readable review reasons and flag for a deal."""
+    reasons: List[str] = []
+
+    def _add_reason(text: str) -> None:
+        if text and text not in reasons:
+            reasons.append(text)
+
+    ident = identification if isinstance(identification, dict) else deal.get("identification")
+    ident_status = ident.get("status") if isinstance(ident, dict) else None
+    has_isin = bool(deal.get("isin_text"))
+    if not has_isin and ident_status not in {"primary_isin_match", "secondary_issuer_match"}:
+        if deal.get("partial_isin_text"):
+            _add_reason("Partial ISIN needs full 12-character confirmation")
+        elif ident_status == "identified_by_terms":
+            _add_reason("Missing ISIN (bond identification pending)")
+        else:
+            _add_reason("Missing ISIN (unidentified bond)")
+
+    owner_side = str(deal.get("owner_side") or "").strip().upper()
+    if owner_side in {"", "UNKNOWN"}:
+        _add_reason("Missing owner side (unresolved)")
+
+    warnings = set(deal.get("warnings") or [])
+    errors = set(deal.get("errors") or [])
+    missing_fields = set(deal.get("missing_fields") or [])
+
+    has_price = deal.get("price") is not None and deal.get("price") != ""
+    has_ytm = deal.get("ytm") is not None and deal.get("ytm") != ""
+    if not has_price and not has_ytm:
+        _add_reason("Missing price and YTM")
+    if "yield_out_of_expected_range" in warnings:
+        _add_reason("YTM value outside expected range")
+
+    if not deal.get("quantity_text") or "invalid_quantity_text" in warnings:
+        _add_reason("Missing or invalid quantity")
+
+    if "unparsed_maturity_text" in warnings:
+        _add_reason("Ambiguous or unparsed maturity date")
+    if deal.get("settlement_needs_review") or "settlement_needs_review" in warnings:
+        _add_reason("Ambiguous or unverified settlement terms")
+
+    if "buyer_equals_seller" in errors:
+        _add_reason("Buyer and seller cannot be the same party")
+    if "later_acceptance_evidence" in missing_fields:
+        _add_reason("Missing confirmation after last quoted term")
+    if "unlinked_cancellation_refusal" in warnings:
+        _add_reason("Cancellation refusal is not linked to an offer")
+    if "ambiguous_lifecycle_event" in warnings:
+        _add_reason("Ambiguous confirmation phrasing needs review")
+
+    if not reasons and preserve_needs_review and deal.get("needs_review"):
+        _add_reason("Extraction confidence below review threshold")
+
+    return reasons, bool(reasons)
+
+
+_IDENTITY_STOPWORDS = {
+    "bond",
+    "bonds",
+    "ncd",
+    "debenture",
+    "debentures",
+    "series",
+    "sr",
+    "tranche",
+    "maturity",
+    "coupon",
+    "cpn",
+    "taxable",
+    "perpetual",
+}
+
+
+def _bond_core_tokens(deal: Dict[str, Any]) -> set[str]:
+    raw = str(deal.get("bond_identity_text") or deal.get("issuer_text") or "").lower()
+    raw = re.sub(r"\d+(?:\.\d+)?\s*%", " ", raw)
+    raw = re.sub(r"\b(?:19|20|21)\d{2}\b", " ", raw)
+    tokens = {
+        tok
+        for tok in re.findall(r"[a-z]{2,}", raw)
+        if tok not in _IDENTITY_STOPWORDS
+    }
+    return tokens
+
+
+def _parsed_maturity_tuple(deal: Dict[str, Any]) -> Optional[Tuple[int, Optional[int], Optional[int]]]:
+    m_date = deal.get("maturity_date")
+    if isinstance(m_date, str):
+        m = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})", m_date.strip())
+        if m:
+            return int(m.group(1)), int(m.group(2)), int(m.group(3))
+    m_ym = deal.get("maturity_ym")
+    if isinstance(m_ym, str):
+        m = re.fullmatch(r"(\d{4})-(\d{2})", m_ym.strip())
+        if m:
+            return int(m.group(1)), int(m.group(2)), None
+    m_text = deal.get("maturity_text")
+    if m_text is None:
+        return None
+    normalized = normalize_maturity(str(m_text))
+    if normalized.get("maturity_date"):
+        m = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})", normalized["maturity_date"])
+        if m:
+            return int(m.group(1)), int(m.group(2)), int(m.group(3))
+    if normalized.get("maturity_ym"):
+        m = re.fullmatch(r"(\d{4})-(\d{2})", normalized["maturity_ym"])
+        if m:
+            return int(m.group(1)), int(m.group(2)), None
+    yr = re.fullmatch(r"((?:19|20|21)\d{2})", str(m_text).strip())
+    if yr:
+        return int(yr.group(1)), None, None
+    return None
+
+
+def _maturity_specificity(deal: Dict[str, Any]) -> int:
+    tup = _parsed_maturity_tuple(deal)
+    if not tup:
+        return 1 if deal.get("maturity_text") else 0
+    return (3 if tup[2] is not None else (2 if tup[1] is not None else 1)) + (
+        1 if deal.get("maturity_date") else 0
+    )
+
+
+def _settlement_offset_code(deal: Dict[str, Any]) -> Optional[str]:
+    text = str(deal.get("settlement_text") or "")
+    m = re.search(r"\bT\s*\+\s*(\d+)\b", text, re.IGNORECASE)
+    if m:
+        return f"T+{m.group(1)}"
+    if re.search(r"\bTOM\b", text, re.IGNORECASE):
+        return "T+1"
+    if re.search(r"\bCASH\b", text, re.IGNORECASE):
+        return "T+0"
+    return None
+
+
+def _parse_optional_iso_datetime(value: Any) -> Optional[datetime]:
+    if isinstance(value, datetime):
+        return value
+    if isinstance(value, str) and value.strip():
+        try:
+            return datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    return None
+
+
+def _deals_are_compatible_duplicate(
+    canonical: Dict[str, Any],
+    candidate: Dict[str, Any],
+) -> bool:
+    if canonical.get("extraction_failed") or candidate.get("extraction_failed"):
+        return False
+
+    c_status = canonical.get("status")
+    d_status = candidate.get("status")
+    if (c_status == "REJECTED") != (d_status == "REJECTED"):
+        return False
+
+    c_isin = str(canonical.get("isin_text") or "").strip().upper()
+    d_isin = str(candidate.get("isin_text") or "").strip().upper()
+    if c_isin and d_isin and c_isin != d_isin:
+        return False
+
+    c_tokens = _bond_core_tokens(canonical)
+    d_tokens = _bond_core_tokens(candidate)
+    if c_tokens and d_tokens and not (c_tokens <= d_tokens or d_tokens <= c_tokens):
+        return False
+
+    c_coupon = canonical.get("coupon_rate")
+    d_coupon = candidate.get("coupon_rate")
+    if (
+        isinstance(c_coupon, (int, float))
+        and isinstance(d_coupon, (int, float))
+        and abs(float(c_coupon) - float(d_coupon)) > 0.01
+    ):
+        return False
+
+    c_mat = _parsed_maturity_tuple(canonical)
+    d_mat = _parsed_maturity_tuple(candidate)
+    if c_mat and d_mat:
+        if c_mat[0] != d_mat[0]:
+            return False
+        if c_mat[1] is not None and d_mat[1] is not None and c_mat[1] != d_mat[1]:
+            return False
+        if c_mat[2] is not None and d_mat[2] is not None and c_mat[2] != d_mat[2]:
+            return False
+    elif canonical.get("maturity_text") and candidate.get("maturity_text"):
+        if (
+            str(canonical["maturity_text"]).strip().casefold()
+            != str(candidate["maturity_text"]).strip().casefold()
+        ):
+            return False
+
+    c_qty = canonical.get("normalized_quantity") or (
+        normalize_quantity(canonical.get("quantity_text"))
+        if canonical.get("quantity_text")
+        else None
+    )
+    d_qty = candidate.get("normalized_quantity") or (
+        normalize_quantity(candidate.get("quantity_text"))
+        if candidate.get("quantity_text")
+        else None
+    )
+    if (
+        isinstance(c_qty, (int, float))
+        and isinstance(d_qty, (int, float))
+        and abs(float(c_qty) - float(d_qty)) > 1e-6 * max(1.0, abs(float(c_qty)), abs(float(d_qty)))
+    ):
+        return False
+
+    c_price = canonical.get("price")
+    d_price = candidate.get("price")
+    if (
+        isinstance(c_price, (int, float))
+        and isinstance(d_price, (int, float))
+        and abs(float(c_price) - float(d_price)) > 1e-4
+    ):
+        return False
+
+    c_ytm = canonical.get("ytm")
+    d_ytm = candidate.get("ytm")
+    if (
+        isinstance(c_ytm, (int, float))
+        and isinstance(d_ytm, (int, float))
+        and abs(float(c_ytm) - float(d_ytm)) > 0.02
+    ):
+        return False
+
+    c_side = str(canonical.get("owner_side") or "").strip().upper()
+    d_side = str(candidate.get("owner_side") or "").strip().upper()
+    if c_side in {"BUY", "SELL"} and d_side in {"BUY", "SELL"} and c_side != d_side:
+        return False
+
+    c_buyer = str(canonical.get("buyer_text") or "").strip().casefold()
+    d_buyer = str(candidate.get("buyer_text") or "").strip().casefold()
+    c_seller = str(canonical.get("seller_text") or "").strip().casefold()
+    d_seller = str(candidate.get("seller_text") or "").strip().casefold()
+    if c_buyer and d_buyer and c_buyer != d_buyer:
+        return False
+    if c_seller and d_seller and c_seller != d_seller:
+        return False
+    if c_buyer and d_seller and c_buyer == d_seller:
+        return False
+    if c_seller and d_buyer and c_seller == d_buyer:
+        return False
+
+    c_sdate = canonical.get("settlement_date")
+    d_sdate = candidate.get("settlement_date")
+    if c_sdate and d_sdate and c_sdate != d_sdate:
+        return False
+    c_soff = _settlement_offset_code(canonical)
+    d_soff = _settlement_offset_code(candidate)
+    if c_soff and d_soff and c_soff != d_soff:
+        return False
+
+    c_ctx_id = canonical.get("source_context_id") or canonical.get("context_id")
+    d_ctx_id = candidate.get("source_context_id") or candidate.get("context_id")
+    same_context = bool(c_ctx_id and c_ctx_id == d_ctx_id)
+
+    c_stack_id = canonical.get("source_stack_id") or canonical.get("stack_id")
+    d_stack_id = candidate.get("source_stack_id") or candidate.get("stack_id")
+    same_stack = bool(c_stack_id and c_stack_id == d_stack_id)
+
+    c_dt = _parse_optional_iso_datetime(canonical.get("source_timestamp") or canonical.get("deal_time"))
+    d_dt = _parse_optional_iso_datetime(candidate.get("source_timestamp") or candidate.get("deal_time"))
+    if (
+        not same_context
+        and not same_stack
+        and c_dt is not None
+        and d_dt is not None
+        and abs((d_dt - c_dt).total_seconds()) > 4 * 3600
+    ):
+        return False
+
+    anchors = 0
+    if c_isin and d_isin and c_isin == d_isin:
+        anchors += 2
+    if c_tokens and d_tokens and (c_tokens <= d_tokens or d_tokens <= c_tokens):
+        anchors += 1
+    if c_qty is not None and d_qty is not None:
+        anchors += 1
+    if (c_buyer and d_buyer) or (c_seller and d_seller):
+        anchors += 1
+    if (c_price is not None and d_price is not None) or (
+        isinstance(c_ytm, (int, float)) and isinstance(d_ytm, (int, float))
+    ):
+        anchors += 1
+    if c_coupon is not None and d_coupon is not None:
+        anchors += 1
+    if c_mat is not None and d_mat is not None:
+        anchors += 1
+
+    trade_term_matches = 0
+    if c_qty is not None and d_qty is not None:
+        trade_term_matches += 1
+    if (c_buyer and d_buyer) or (c_seller and d_seller):
+        trade_term_matches += 1
+    if c_price is not None and d_price is not None:
+        trade_term_matches += 1
+    if isinstance(c_ytm, (int, float)) and isinstance(d_ytm, (int, float)):
+        trade_term_matches += 1
+    if c_coupon is not None and d_coupon is not None:
+        trade_term_matches += 1
+    if c_mat is not None and d_mat is not None:
+        trade_term_matches += 1
+
+    canonical_has_trade = c_qty is not None or c_price is not None or isinstance(c_ytm, (int, float))
+    candidate_adds_detail = (
+        canonical_has_trade
+        and d_status != "CONCLUDED"
+        and any(
+            candidate.get(f) is not None and canonical.get(f) is None
+            for f in ("maturity_date", "settlement_date", "settlement_text", "ytm", "price", "buyer_text", "seller_text")
+        )
+    )
+
+    if same_stack:
+        return True
+    if same_context:
+        candidate_is_partial = not (d_tokens or d_isin) or d_status != "CONCLUDED"
+        return anchors >= 1 or candidate_is_partial
+    if trade_term_matches == 0 and not candidate_adds_detail:
+        return False
+    if c_status == "CONCLUDED" and d_status == "CONCLUDED":
+        return anchors >= 3 and trade_term_matches >= 2
+    return anchors >= 2
+
+
+def _merge_two_deals(canonical: Dict[str, Any], candidate: Dict[str, Any]) -> Dict[str, Any]:
+    merged = dict(canonical)
+
+    if canonical.get("status") == "CONCLUDED" or candidate.get("status") == "CONCLUDED":
+        merged["status"] = "CONCLUDED"
+        merged["status_evidence"] = (
+            canonical.get("status_evidence") or candidate.get("status_evidence")
+        )
+    elif canonical.get("status") != "REJECTED" and candidate.get("status") in EXTRACTION_STATUSES:
+        merged["status"] = canonical.get("status") or candidate.get("status")
+
+    fill_fields = (
+        "bond_identity_text",
+        "isin_text",
+        "partial_isin_text",
+        "issuer_text",
+        "coupon_rate",
+        "credit_rating",
+        "quantity_text",
+        "normalized_quantity",
+        "price",
+        "price_type",
+        "spread",
+        "buyer_text",
+        "seller_text",
+        "deal_time",
+        "source_timestamp",
+        "source_chat_id",
+        "source_stack_id",
+    )
+    for field in fill_fields:
+        if merged.get(field) in (None, "", []) and candidate.get(field) not in (None, "", []):
+            merged[field] = candidate[field]
+
+    c_owner = str(merged.get("owner_side") or "").strip().upper()
+    d_owner = str(candidate.get("owner_side") or "").strip().upper()
+    if c_owner in {"", "UNKNOWN"} and d_owner in {"BUY", "SELL"}:
+        merged["owner_side"] = candidate["owner_side"]
+    elif not merged.get("owner_side") and candidate.get("owner_side"):
+        merged["owner_side"] = candidate["owner_side"]
+
+    if _maturity_specificity(candidate) > _maturity_specificity(merged):
+        for mf in ("maturity_text", "maturity_date", "maturity_ym"):
+            if candidate.get(mf) is not None:
+                merged[mf] = candidate[mf]
+    else:
+        for mf in ("maturity_date", "maturity_ym", "maturity_text"):
+            if merged.get(mf) is None and candidate.get(mf) is not None:
+                merged[mf] = candidate[mf]
+
+    c_has_sdate = bool(merged.get("settlement_date"))
+    d_has_sdate = bool(candidate.get("settlement_date"))
+    if (d_has_sdate and not c_has_sdate) or (
+        d_has_sdate == c_has_sdate
+        and len(str(candidate.get("settlement_text") or ""))
+        > len(str(merged.get("settlement_text") or ""))
+    ):
+        for sf in ("settlement_text", "settlement_date", "settlement_type", "settlement_needs_review"):
+            if candidate.get(sf) is not None:
+                merged[sf] = candidate[sf]
+    elif merged.get("settlement_text") is None and candidate.get("settlement_text") is not None:
+        merged["settlement_text"] = candidate["settlement_text"]
+        if merged.get("settlement_date") is None:
+            merged["settlement_date"] = candidate.get("settlement_date")
+
+    if merged.get("ytm") is None and candidate.get("ytm") is not None:
+        merged["ytm"] = candidate["ytm"]
+        merged["ytm_values"] = candidate.get("ytm_values") or []
+        merged["ytm_is_approximate"] = bool(candidate.get("ytm_is_approximate"))
+    elif candidate.get("ytm_is_approximate"):
+        merged["ytm_is_approximate"] = True
+
+    c_ev = dict(merged.get("evidence") or {}) if isinstance(merged.get("evidence"), dict) else {}
+    d_ev = candidate.get("evidence") if isinstance(candidate.get("evidence"), dict) else {}
+    for ev_key, ev_list in d_ev.items():
+        combined = list(c_ev.get(ev_key) or [])
+        if isinstance(ev_list, list):
+            for item in ev_list:
+                if item not in combined:
+                    combined.append(item)
+        c_ev[ev_key] = combined
+    merged["evidence"] = c_ev
+
+    c_msg_ids = list(merged.get("evidence_message_ids") or [])
+    for mid in candidate.get("evidence_message_ids") or []:
+        if mid not in c_msg_ids:
+            c_msg_ids.append(mid)
+    if c_msg_ids:
+        merged["evidence_message_ids"] = c_msg_ids
+
+    all_ctx_msg_ids = list(merged.get("message_ids") or [])
+    for mid in candidate.get("message_ids") or []:
+        if mid not in all_ctx_msg_ids:
+            all_ctx_msg_ids.append(mid)
+    if all_ctx_msg_ids:
+        merged["message_ids"] = all_ctx_msg_ids
+
+    all_indices = sorted({
+        idx
+        for idx in [*(merged.get("message_indices") or []), *(candidate.get("message_indices") or [])]
+        if isinstance(idx, int)
+    })
+    if all_indices:
+        merged["message_indices"] = all_indices
+
+    c_num_map = dict(merged.get("message_number_map") or {})
+    for ref, mid in (candidate.get("message_number_map") or {}).items():
+        c_num_map.setdefault(ref, mid)
+    if c_num_map:
+        merged["message_number_map"] = c_num_map
+
+    c_events = list(merged.get("stack_events") or [])
+    for evt in candidate.get("stack_events") or []:
+        if evt not in c_events:
+            c_events.append(evt)
+    if c_events:
+        merged["stack_events"] = c_events
+
+    ctx_ids = list(
+        dict.fromkeys([
+            *(merged.get("context_ids") or ([merged["context_id"]] if merged.get("context_id") else [])),
+            *(candidate.get("context_ids") or ([candidate["context_id"]] if candidate.get("context_id") else [])),
+        ])
+    )
+    if ctx_ids:
+        merged["context_ids"] = ctx_ids
+    merged["_consolidated"] = True
+
+    for list_field in ("warnings", "errors"):
+        combined = list(dict.fromkeys([*(merged.get(list_field) or []), *(candidate.get(list_field) or [])]))
+        merged[list_field] = combined
+
+    missing = list(merged.get("missing_fields") or [])
+    if merged.get("price") is not None or merged.get("ytm") is not None:
+        missing = [item for item in missing if item != "ytm"]
+    if merged.get("quantity_text"):
+        missing = [item for item in missing if item != "quantity_text"]
+    if merged.get("bond_identity_text") or merged.get("isin_text"):
+        missing = [item for item in missing if item != "bond_identity"]
+    if merged.get("status") == "CONCLUDED":
+        missing = [item for item in missing if item != "later_acceptance_evidence"]
+    merged["missing_fields"] = missing
+
+    merged["settlement_needs_review"] = bool(
+        merged.get("settlement_needs_review") and not merged.get("settlement_date")
+    )
+    if isinstance(merged.get("warnings"), list) and merged.get("maturity_date"):
+        merged["warnings"] = [w for w in merged["warnings"] if w != "unparsed_maturity_text"]
+
+    review_reasons, needs_review = compute_deal_review_summary(merged)
+    merged["review_reasons"] = review_reasons
+    merged["needs_review"] = bool(needs_review)
+    return merged
+
+
+def consolidate_deals_with_identifications(
+    deals: Sequence[Dict[str, Any]],
+    identification_results: Optional[Sequence[Any]] = None,
+) -> Tuple[List[Dict[str, Any]], List[Any]]:
+    """Consolidate compatible partial/duplicate deals while keeping distinct deals separate."""
+    consolidated_deals: List[Dict[str, Any]] = []
+    consolidated_idents: List[Any] = []
+    ident_list = list(identification_results) if identification_results is not None else [None] * len(deals)
+
+    for idx, deal in enumerate(deals):
+        ident = ident_list[idx] if idx < len(ident_list) else None
+        if not isinstance(deal, dict) or deal.get("extraction_failed"):
+            consolidated_deals.append(deal)
+            consolidated_idents.append(ident)
+            continue
+
+        matched_pos: Optional[int] = None
+        for existing_idx, existing_deal in enumerate(consolidated_deals):
+            if _deals_are_compatible_duplicate(existing_deal, deal):
+                matched_pos = existing_idx
+                break
+
+        if matched_pos is None:
+            consolidated_deals.append(dict(deal))
+            consolidated_idents.append(ident)
+        else:
+            existing_deal = consolidated_deals[matched_pos]
+            merged = _merge_two_deals(existing_deal, deal)
+            if consolidated_idents[matched_pos] is None and ident is not None:
+                consolidated_idents[matched_pos] = ident
+            elif merged.get("identification") is None and isinstance(deal.get("identification"), dict):
+                merged["identification"] = deal["identification"]
+            consolidated_deals[matched_pos] = merged
+            logger.info(
+                "Consolidated partial/duplicate deal %s into deal %s (instrument=%s, qty=%s, price=%s, ytm=%s, status=%s)",
+                deal.get("source_context_id") or idx,
+                existing_deal.get("source_context_id") or matched_pos,
+                merged.get("bond_identity_text") or merged.get("isin_text"),
+                merged.get("quantity_text"),
+                merged.get("price"),
+                merged.get("ytm"),
+                merged.get("status"),
+            )
+
+    return consolidated_deals, consolidated_idents
+
+
+def consolidate_extracted_deals(
+    deals: Sequence[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Consolidate compatible partial/duplicate deals into canonical deals."""
+    consolidated_deals, _ = consolidate_deals_with_identifications(deals)
+    return consolidated_deals
